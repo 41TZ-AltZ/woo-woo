@@ -1,0 +1,3274 @@
+        if not game:IsLoaded() then game.Loaded:Wait() end
+
+        local FOLDER = "AltZ Hub"
+        local MACRO_DIR = FOLDER .. "/TDX_Macros"
+        local LOGO = "rbxassetid://90559595473272"
+
+        local function fetch(url)
+            local ok, src = pcall(function() return game:HttpGet(url, true) end)
+            if ok and type(src) == "string" then return src end
+            local req = (syn and syn.request) or (http and http.request) or http_request or request
+            local okr, res = pcall(req or error, { Url = url, Method = "GET" })
+            return okr and type(res) == "table" and res.Body or nil
+        end
+
+        local function loadStarHub()
+            local altSource = fetch("https://raw.githubusercontent.com/41TZ-AltZ/Alternate-UI/refs/heads/main/ui")
+            local altChunk = altSource and #altSource > 1000 and loadstring(altSource, "=Alternate-UI")
+            if altChunk then
+                local okAlt, altLib = pcall(function() return altChunk("module").StarHub() end)
+                if okAlt then return altLib end
+                warn("[Nexara UI] Alternate-UI failed: " .. tostring(altLib))
+            end
+            local nexaraSource = isfile and isfile("ui.luau") and readfile("ui.luau")
+            local nexaraChunk = nexaraSource and loadstring(nexaraSource, "=ui.luau")
+            if nexaraChunk then
+                local okNexara, nexaraLib = pcall(function() return nexaraChunk("module").StarHub() end)
+                if okNexara then return nexaraLib end
+                warn("[Nexara UI] fallback to StarHub: " .. tostring(nexaraLib))
+            end
+            _G.STARHUB_LIBRARY_ONLY = true
+            local lib, err
+            for _, url in ipairs({
+                "https://raw.githubusercontent.com/STARLARP/StarHub-UI/main/StarHubUI.lua",
+                "https://cdn.jsdelivr.net/gh/STARLARP/StarHub-UI@main/StarHubUI.lua",
+            }) do
+                local src = fetch(url)
+                local fn, ce
+                if src and #src > 1000 then fn, ce = loadstring(src) end
+                if fn then
+                    local ok, res = pcall(fn)
+                    lib = ok and (type(res) == "table" and res or (getgenv and getgenv().StarHubUI) or _G.StarHubUI)
+                    err = ok and "chunk returned " .. typeof(res) or res
+                else
+                    err = ce or "fetch failed"
+                end
+                if type(lib) == "table" then break end
+            end
+            _G.STARHUB_LIBRARY_ONLY = nil
+            assert(type(lib) == "table", "StarHub UI failed: " .. tostring(err))
+            return lib
+        end
+
+        local Players = game:GetService("Players")
+        local ReplicatedStorage = game:GetService("ReplicatedStorage")
+        local HttpService = game:GetService("HttpService")
+        local CoreGui = game:GetService("CoreGui")
+        local player = Players.LocalPlayer
+
+        local genv = (getgenv and getgenv()) or _G
+        
+        local SELF = debug.info(1, "f")
+        if type(SELF) ~= "function" then SELF = nil end
+        local hadSession = genv.AltZTDXSession ~= nil
+        local SESSION = {}
+        genv.AltZTDXSession = SESSION
+        local function alive() return genv.AltZTDXSession == SESSION end
+
+        local onClose
+        do
+            local closeTasks = {}
+            onClose = function(fn) closeTasks[#closeTasks + 1] = fn end
+            task.spawn(function()
+                while alive() do task.wait(1) end
+                for _, fn in ipairs(closeTasks) do pcall(fn) end
+            end)
+        end
+
+        local Scan = {}
+
+        function Scan.query(root, selector)
+            local ok, found = pcall(function() return root:QueryDescendants(selector) end)
+            if ok and type(found) == "table" then return found end
+            return root:GetDescendants()
+        end
+
+        function Scan.sliced(list, fn, keepGoing)
+            local budgetEnd = os.clock() + 0.0015
+            for _, inst in ipairs(list) do
+                if os.clock() > budgetEnd then
+                    task.wait()
+                    if not keepGoing() then return end
+                    budgetEnd = os.clock() + 0.0015
+                end
+                fn(inst)
+            end
+        end
+
+        local LOBBY_PLACE = 9503261072
+        local Remotes = ReplicatedStorage:FindFirstChild("Remotes") or ReplicatedStorage:WaitForChild("Remotes", 10)
+        local Client = player:WaitForChild("PlayerScripts"):WaitForChild("Client", 10)
+        local IN_MATCH = false
+        if game.PlaceId ~= LOBBY_PLACE and Remotes and Client then
+            IN_MATCH = Remotes:WaitForChild("PlaceTower", 15) ~= nil
+        end
+
+        local TowerClass, PlayerClass, PlaceTower, UpgradeRequest, SellTower, SkipWaveVote, ChangeQueryType
+        if IN_MATCH then
+            local ok = pcall(function()
+                TowerClass = require(Client:WaitForChild("GameClass", 15):WaitForChild("TowerClass", 15))
+                PlayerClass = require(Client:WaitForChild("PlayerClass", 15))
+            end)
+            PlaceTower = Remotes:FindFirstChild("PlaceTower")
+            UpgradeRequest = Remotes:WaitForChild("TowerUpgradeRequest", 10)
+            SellTower = Remotes:WaitForChild("SellTower", 10)
+            SkipWaveVote = Remotes:WaitForChild("SkipWaveVoteCast", 10)
+            ChangeQueryType = Remotes:FindFirstChild("ChangeQueryType")
+            if not (ok and TowerClass and PlayerClass and PlaceTower and UpgradeRequest and SellTower) then
+                IN_MATCH = false
+            end
+        end
+
+        local function getCash()
+            if not PlayerClass then return 0 end
+            local ok, v = pcall(function() return PlayerClass.GetLocalPlayerWrapper().Stats:GetCash() end)
+            return ok and tonumber(v) or 0
+        end
+
+        local Gui = {
+            root = player:WaitForChild("PlayerGui"), cache = {},
+            WAVE = { "Interface", "GameInfoBar", "Default", "Wave", "WaveText" },
+            MAPVOTE = { "Interface", "MapVotingScreen" },
+            SKIPVOTE = { "Interface", "TopAreaQueueFrame", "SkipWaveVoteScreen" },
+            GAMEOVER = { "Interface", "GameOverScreen" },
+        }
+        function Gui.node(path)
+            local hit = Gui.cache[path]
+            if hit and hit:IsDescendantOf(Gui.root) then return hit end
+            local node = Gui.root
+            for _, name in ipairs(path) do
+                node = node:FindFirstChild(name)
+                if not node then
+                    Gui.cache[path] = nil
+                    return nil
+                end
+            end
+            Gui.cache[path] = node
+            return node
+        end
+        function Gui.readVisible(node) return node.Visible end
+        function Gui.visible(path)
+            local node = Gui.node(path)
+            if not node then return false end
+            local ok, shown = pcall(Gui.readVisible, node)
+            return ok and shown == true
+        end
+
+        local function getWave()
+            local label = Gui.node(Gui.WAVE)
+            return label and tonumber(label.Text:match("%d+")) or 0
+        end
+
+        local function mapVoteOpen()
+            return Gui.visible(Gui.MAPVOTE)
+        end
+
+        local towerScan = { at = -1, list = {} }
+        local function scanTowers()
+            local list = {}
+            if not TowerClass then return list end
+            local ok, all = pcall(TowerClass.GetTowers)
+            if not ok or type(all) ~= "table" then return list end
+            for _, t in pairs(all) do
+                if type(t) == "table" and t.OwnedByLocalPlayer and not t.Destroyed and t.Hash ~= nil then
+                    list[t.Hash] = t
+                end
+            end
+            return list
+        end
+        local function myTowers()
+            local now = time()
+            if towerScan.at ~= now then
+                towerScan.at, towerScan.list = now, scanTowers()
+            end
+            return towerScan.list
+        end
+
+        local function pathLevel(t, path)
+            local ok, v = pcall(function() return t.LevelHandler:GetLevelOnPath(path) end)
+            return ok and tonumber(v) or 0
+        end
+
+        local function towerPos(t)
+            local cf = t.SpawnCFrame or t.CFrame
+            return cf and cf.Position or Vector3.zero
+        end
+
+        local function ensureDir()
+            pcall(function()
+                if not isfolder(FOLDER) then makefolder(FOLDER) end
+                if not isfolder(MACRO_DIR) then makefolder(MACRO_DIR) end
+            end)
+        end
+
+        local function cleanName(name)
+            name = tostring(name or ""):gsub("[^%w%-_ ]", ""):gsub("^%s+", ""):gsub("%s+$", "")
+            return name ~= "" and name or "default"
+        end
+
+        local function macroPath(name)
+            name = cleanName(name)
+            return MACRO_DIR .. "/" .. name .. ".json", name
+        end
+
+        local function readMacro(name)
+            local path = macroPath(name)
+            local ok, data = pcall(function() return HttpService:JSONDecode(readfile(path)) end)
+            if ok and type(data) == "table" and type(data.steps) == "table" then return data end
+            return nil
+        end
+
+        local function listMacros()
+            ensureDir()
+            local names = {}
+            pcall(function()
+                for _, f in ipairs(listfiles(MACRO_DIR)) do
+                    local n = tostring(f):match("([^/\\]+)%.json$")
+                    if n then names[#names + 1] = n end
+                end
+            end)
+            table.sort(names)
+            return names
+        end
+
+        local Lang = { dict = {
+            ["ตอนนี้อยู่ใน Lobby: เข้าด่านแล้วรันสคริปต์อีกครั้งเพื่อ Record / Playback"] = "You're in the Lobby: join a match and run the script again to Record / Playback",
+            ["Nothing recorded, not saved."] = "ยังไม่ได้อัดอะไร เลยไม่ได้บันทึก",
+            ["Macro finished."] = "มาโครจบแล้ว",
+            ["Data reset. Recording / playback stopped and cleared."] = "ล้างข้อมูลแล้ว หยุดอัด / เล่นและเคลียร์ทั้งหมด",
+            ["MODULES"] = "โมดูล",
+            ["Dashboard"] = "แดชบอร์ด",
+            ["LIVE"] = "สด",
+            ["Status"] = "สถานะ",
+            ["Match"] = "แมตช์",
+            ["Towers"] = "ป้อม",
+            ["Macro"] = "มาโคร",
+            ["SESSION"] = "เซสชัน",
+            ["Results"] = "ผลการเล่น",
+            ["Performance"] = "ประสิทธิภาพ",
+            ["Active Features"] = "ฟีเจอร์ที่เปิดอยู่",
+            ["Live Match"] = "แมตช์สด",
+            ["Wave"] = "เวฟ",
+            ["Cash"] = "เงิน",
+            ["Match Time"] = "เวลาในด่าน",
+            ["Selected"] = "ที่เลือก",
+            ["Progress"] = "ความคืบหน้า",
+            ["ขั้นที่เล่นไปแล้ว / ทั้งหมด"] = "Steps played / total",
+            ["Win Rate"] = "อัตราชนะ",
+            ["FPS · Ping"] = "FPS · ปิง",
+            ["QUICK"] = "ทางลัด",
+            ["RECORD"] = "อัดมาโคร",
+            ["Macro Name"] = "ชื่อมาโคร",
+            ["ชื่อ macro (ใช้ทั้งตอนอัดและตอนเล่น)"] = "Macro name (used for recording and playback)",
+            ["Record"] = "อัด",
+            ["เปิด = เริ่มอัด (วาง / อัป / ขาย ตามปกติ) · ปิด = หยุดแล้วบันทึก"] = "On = start recording (place / upgrade / sell normally) · Off = stop and save",
+            ["Stop playback first."] = "หยุดเล่นมาโครก่อน",
+            ["Reset Data"] = "ล้างข้อมูล",
+            ["หยุดอัด/เล่นทั้งหมด แล้วล้างข้อมูลที่อัดค้างไว้ (ไม่ลบไฟล์ที่บันทึกแล้ว)"] = "Stop all recording / playback and clear unsaved data (saved files are kept)",
+            ["PLAYBACK"] = "เล่นมาโคร",
+            ["Playback"] = "เล่นมาโคร",
+            ["เล่น macro ที่เลือก (รอ wave + เงินให้พอก่อนทำแต่ละขั้น)"] = "Play the selected macro (waits for the wave + enough cash before each step)",
+            ["Stop recording first."] = "หยุดอัดก่อน",
+            ["Auto Playback"] = "เล่นมาโครอัตโนมัติ",
+            ["เข้าด่านแล้วเล่น macro ที่เลือกให้เองทันที (ใช้คู่กับ autoexec)"] = "Plays the selected macro as soon as you join a match (use with autoexec)",
+            ["Auto Skip Wave"] = "ข้ามเวฟอัตโนมัติ",
+            ["โหวต Skip Wave อัตโนมัติ"] = "Automatically votes Skip Wave",
+            ["Step Delay"] = "หน่วงแต่ละขั้น",
+            ["SEC"] = "วินาที",
+            ["Place Jitter"] = "สุ่มตำแหน่งวาง",
+            ["STUD"] = "สตัด",
+            ["SAVED MACROS"] = "มาโครที่บันทึกไว้",
+            ["No macros saved yet"] = "ยังไม่มีมาโครที่บันทึกไว้",
+            ["อัด macro แล้วจะขึ้นในช่อง Select Macro"] = "Recorded macros show up in Select Macro",
+            ["Select Macro"] = "เลือกมาโคร",
+            ["(ยังไม่มี macro)"] = "(no macros yet)",
+            ["Refresh List"] = "โหลดรายชื่อใหม่",
+            ["โหลดรายชื่อ macro ที่บันทึกไว้ใหม่"] = "Reload the list of saved macros",
+            ["Delete Selected Macro"] = "ลบมาโครที่เลือก",
+            ["ลบไฟล์ macro ตามชื่อที่เลือก (กด 2 ครั้งเพื่อยืนยัน)"] = "Delete the selected macro file (click twice to confirm)",
+            ["ไฟล์เสีย / อ่านไม่ได้"] = "File is broken / unreadable",
+            ["MATCH"] = "แมตช์",
+            ["FARM"] = "ฟาร์ม",
+            ["WEBHOOK"] = "เว็บฮุค",
+            ["DRONE AIM"] = "โดรน: เล็ง",
+            ["ABILITY"] = "สกิล",
+            ["DRONE FIRE"] = "โดรน: ยิง",
+            ["GRAPHICS"] = "กราฟิก",
+            ["SCREEN"] = "หน้าจอ",
+            ["Auto Ability"] = "ใช้สกิลป้อมอัตโนมัติ",
+            ["Streamer Mode"] = "โหมดสตรีมเมอร์",
+            ["ซ่อนชื่อเรา: ทุกที่ที่มีชื่อ/ชื่อแสดงของเราจะเขียนว่า Nexara"] = "Hides your name: anywhere your name / display name appears shows Nexara",
+            ["Ability Tower"] = "ป้อมที่ตั้งค่าสกิล",
+            ["In-Range Only"] = "กดเฉพาะมอนในวง",
+            ["Refresh Loadout"] = "รีเฟรช Loadout",
+            ["Show In-Range Towers"] = "ดูป้อมที่กดเฉพาะในวง",
+            ["เลือกป้อมจาก Loadout แล้วเปิด In-Range Only = กดสกิลเฉพาะตอนมีมอนในวง"] = "Pick a loadout tower, then turn on In-Range Only = ability fires only when an enemy is in range",
+            ["ป้อมที่เลือก: กดสกิลเฉพาะตอนมีมอนอยู่ในวงระยะ"] = "Selected tower: uses its ability only when an enemy is inside its range",
+            ["ดึงรายชื่อป้อมจาก Loadout / ป้อมบนแมพใหม่"] = "Reloads towers from your loadout / towers on the map",
+            ["แสดงรายชื่อป้อมที่ตั้งเป็น In-Range Only"] = "Shows towers set to In-Range Only",
+            ["ใช้สกิลทาวเวอร์อัตโนมัติเมื่อคูลดาวน์หมด (ข้ามสกิลที่ต้องเล็ง/ย้าย/บังคับเอง)"] = "Uses tower abilities when off cooldown (skips ones that need aiming / moving / manual control)",
+            ["Auto Ability works only in a match."] = "ใช้สกิลป้อมอัตโนมัติได้เฉพาะในด่าน",
+            ["Select Mode"] = "เลือกโหมด",
+            ["Join Type"] = "รูปแบบการเข้า",
+            ["Solo"] = "เล่นคนเดียว",
+            ["Group"] = "เล่นกลุ่ม",
+            ["Auto Join Mode"] = "เข้าโหมดอัตโนมัติ",
+            ["อยู่ใน Lobby = กด Play Solo / Play Group + เลือกโหมดให้เอง · Party: หัวตี้กดเริ่ม ลูกตี้กด Ready"] = "In the Lobby: presses Play Solo / Play Group and picks the mode · Party: the leader starts, members press Ready",
+            ["Group: Matchmaking"] = "กลุ่ม: หาคนเล่นด้วย",
+            ["Group: Party"] = "กลุ่ม: ปาร์ตี้เพื่อน",
+            ["Event"] = "อีเวนต์",
+            ["Select Event"] = "เลือกอีเวนต์",
+            ["Event Difficulty"] = "ความยากอีเวนต์",
+            ["Auto (First)"] = "อัตโนมัติ (ความยากแรก)",
+            ["Join"] = "เข้าด่าน",
+            ["EVENT"] = "อีเวนต์",
+            ["TOWER PRESET"] = "ชุดป้อม (Preset)",
+            ["Select Mode = Event, then pick the event and its difficulty"] = "เลือกโหมด = อีเวนต์ แล้วเลือกอีเวนต์กับความยากของด่านนั้น",
+            ["Own Loadout = SKIP & USE OWN LOADOUT (the game lowers rewards)"] = "ป้อมตัวเอง = SKIP & USE OWN LOADOUT (เกมลดรางวัล)",
+            ["Tower Preset"] = "ชุดป้อม",
+            ["Own Loadout"] = "ป้อมตัวเอง",
+            ["Assault"] = "Assault (โจมตี)",
+            ["Support"] = "Support (ซัพพอร์ต)",
+            ["Heavy Weapons"] = "Heavy Weapons (อาวุธหนัก)",
+            ["Special Forces (VIP)"] = "Special Forces (VIP)",
+            ["Auto Select Preset"] = "เลือกชุดป้อมอัตโนมัติ",
+            ["ในด่าน: เจอจอ SELECT A TOWER PRESET จะกดเลือก loadout ที่ตั้งไว้ให้"] = "In a match: when SELECT A TOWER PRESET shows, picks the chosen loadout",
+            ["Select an event first (Select Event)."] = "เลือกอีเวนต์ก่อน (เลือกอีเวนต์)",
+            ["Dump Event List"] = "บันทึกรายชื่ออีเวนต์",
+            ["บันทึกรายชื่ออีเวนต์ทั้งหมดลงไฟล์ TDX_EventList.txt"] = "Saves every event to TDX_EventList.txt",
+            ["Could not write the event list file."] = "เขียนไฟล์รายชื่ออีเวนต์ไม่ได้",
+            ["Auto Vote Mode"] = "โหวตโหมดอัตโนมัติ",
+            ["ในด่าน: ถ้ามีจอโหวตความยาก จะโหวตโหมดที่เลือกแล้วกด Ready ให้"] = "In a match: if a difficulty vote screen shows, votes the selected mode and presses Ready",
+            ["LOBBY AUTO JOIN"] = "เข้าด่านอัตโนมัติ (ล็อบบี้)",
+            ["MAP VOTE"] = "โหวตด่าน",
+            ["Override Map (VIP)"] = "บังคับด่าน (VIP)",
+            ["มี VIP: ถ้ามีด่านที่เลือกอยู่แล้วโหวตเลย ไม่มีค่อยบังคับด่านขึ้นมา แล้วโหวต + Ready ให้"] = "With VIP: votes the selected map if it's already offered, otherwise forces it in, then votes + presses Ready",
+            ["Match found, teleporting..."] = "เจอด่านแล้ว กำลังวาร์ป...",
+            ["Auto Speed Up"] = "เร่งความเร็วเกมอัตโนมัติ",
+            ["เร่งความเร็วเกมอัตโนมัติ (เล่นคนเดียว = เปิดเอง · หลายคน = กดโหวตเร่งให้)"] = "Speeds the game up automatically (solo = turns it on · multiplayer = votes for speed-up)",
+            ["Auto Speed Up works only in a match."] = "เร่งความเร็วอัตโนมัติได้เฉพาะในด่าน",
+            ["Webhook URL ไม่ถูกต้อง (ต้องเป็น https://discord.com/api/webhooks/...)"] = "Invalid webhook URL (must be https://discord.com/api/webhooks/...)",
+            ["Executor นี้ส่ง HTTP request ไม่ได้"] = "This executor can't send HTTP requests",
+            ["Webhook URL"] = "ลิงก์เว็บฮุค",
+            ["ลิงก์ Discord webhook (https://discord.com/api/webhooks/...)"] = "Discord webhook link (https://discord.com/api/webhooks/...)",
+            ["Send Match Result"] = "ส่งผลการเล่น",
+            ["จบด่านแล้วส่งผลเข้า Discord: ชนะ/แพ้ · Level · Gold · Crystals"] = "Sends the result to Discord when a match ends: win / lose · Level · Gold · Crystals",
+            ["Test Webhook"] = "ทดสอบเว็บฮุค",
+            ["ส่งข้อความทดสอบ (Level / Gold / Crystals ตอนนี้)"] = "Sends a test message (current Level / Gold / Crystals)",
+            ["Webhook sent."] = "ส่งเว็บฮุคแล้ว",
+            ["Auto Return to Lobby"] = "กลับล็อบบี้อัตโนมัติ",
+            ["จบด่าน (ชนะ/แพ้) แล้วกลับ Lobby ให้อัตโนมัติ"] = "Returns to the Lobby when the match ends (win / lose)",
+            ["Return Delay"] = "หน่วงก่อนกลับ",
+            ["Game over, returning to Lobby..."] = "จบเกมแล้ว กำลังกลับล็อบบี้...",
+            ["Leave If Not Solo"] = "ออกถ้าไม่ได้เล่นคนเดียว",
+            ["มีคนในด่านมากกว่า 1 คน (นับเราด้วย) = กลับ Lobby ทันที"] = "More than 1 player in the match (counting you) = back to the Lobby right away",
+            ["Rejoin"] = "เข้าเซิร์ฟใหม่",
+            ["เข้าเซิร์ฟเวอร์เดิมใหม่ (กด 2 ครั้งเพื่อยืนยัน) · ในด่านถ้าเข้าเดิมไม่ได้จะกลับ Lobby"] = "Rejoin the same server (click twice to confirm) · in a match, goes to the Lobby if it can't rejoin",
+            ["Click again within 4s to rejoin (progress in this match will be lost)."] = "กดอีกครั้งภายใน 4 วินาทีเพื่อเข้าใหม่ (ความคืบหน้าในด่านนี้จะหาย)",
+            ["Click again within 4s to rejoin."] = "กดอีกครั้งภายใน 4 วินาทีเพื่อเข้าใหม่",
+            ["Can't rejoin this match server, returning to Lobby."] = "เข้าเซิร์ฟด่านนี้ใหม่ไม่ได้ กำลังกลับล็อบบี้",
+            ["Rejoin failed, try again."] = "เข้าใหม่ไม่สำเร็จ ลองอีกครั้ง",
+            ["Rejoining..."] = "กำลังเข้าเซิร์ฟใหม่...",
+            ["Auto Collect Shards"] = "เก็บ Shard อัตโนมัติ",
+            ["วิ่งไปเก็บ Calamity Shard ทันทีที่ดรอปในแมพ (วิ่งเอง ไม่วาป)"] = "Runs to collect Calamity Shards as soon as they drop (walks, no teleport)",
+            ["Auto Collect Shards works only in a match."] = "เก็บ Shard อัตโนมัติได้เฉพาะในด่าน",
+            ["Shard Run Speed"] = "ความเร็ววิ่งเก็บ Shard",
+            ["Anti AFK"] = "กันโดนเตะ AFK",
+            ["กันโดนเตะออกเพราะไม่ได้ขยับ (AFK 20 นาที)"] = "Prevents the idle kick (20 min AFK)",
+            ["Delete Enemy Animations"] = "ลบอนิเมชันศัตรู",
+            ["ลบอนิเมชั่นศัตรูใน workspace.Game.Enemies แบบ loop"] = "Keeps removing enemy animations in workspace.Game.Enemies",
+            ["Clear Dead Bodies"] = "ลบศพ",
+            ["ลบศพมอนและศพลูกน้องทาวเวอร์ (PathEntities) ที่นอนค้างบนแมพ"] = "Removes enemy bodies and tower minion bodies (PathEntities) left on the map",
+            ["Delete VFX"] = "ลบเอฟเฟกต์",
+            ["ลบ VFX ทั้งแมพ (particle, beam, trail, smoke ฯลฯ) · วงระยะสีฟ้าก่อนวางยังเห็นปกติ"] = "Removes VFX across the map (particles, beams, trails, smoke…) · the blue range circle still shows",
+            ["Potato Graphics"] = "กราฟิกต่ำสุด",
+            ["ภาพมันฝรั่ง ลดกราฟิกต่ำสุด (พื้นผิวเรียบ ไม่มีเงา/เอฟเฟกต์แสง/หมอก/ลายพื้น) ปิดแล้วคืนค่าเดิม"] = "Lowest graphics (flat surfaces, no shadows / light effects / fog / textures) · turning it off restores everything",
+            ["Black Screen"] = "จอดำ",
+            ["จอดำ ปิดการเรนเดอร์ 3D + จำกัด FPS ลด GPU/CPU (UI ฮับยังใช้ได้ · RightCtrl ซ่อน/แสดง)"] = "Black screen: stops 3D rendering + caps FPS to save GPU / CPU (hub UI still works · RightCtrl hides / shows)",
+            ["FPS Cap (Black Screen)"] = "จำกัด FPS (จอดำ)",
+            ["Select Map"] = "เลือกด่าน",
+            ["Custom Map Name"] = "ชื่อด่านเอง",
+            ["พิมพ์ชื่อด่านเอง (ถ้าไม่อยู่ในรายการ) · เว้นว่าง = ใช้ที่เลือก"] = "Type a map name (if it's not in the list) · blank = use the selected one",
+            ["Auto Vote Map"] = "โหวตด่านอัตโนมัติ",
+            ["ห้องโหวตด่าน (Solo / Group): มีด่านที่เลือก = โหวตเลย · ไม่มี = เปลี่ยนด่านจนเจอ (เปลี่ยนหมดแล้วโหวตอันแรก) + Ready"] = "Map vote room (Solo / Group): selected map offered = vote it · not offered = change maps until it shows (votes the first one when no changes are left) + Ready",
+            ["Auto Join works only in the Lobby."] = "เข้าด่านอัตโนมัติใช้ได้เฉพาะในล็อบบี้",
+            ["Silent Aim"] = "ยิงเข้าเป้าอัตโนมัติ",
+            ["ยิงโหมดบังคับเอง (first person) โดนหัวทุกนัดโดยไม่ต้องเล็ง · ใช้ได้ทั้งปืนและจรวด"] = "In direct control (first person) every shot hits the head without aiming · works with guns and missiles",
+            ["Drones works only in a match."] = "ฟีเจอร์โดรนใช้ได้เฉพาะในด่าน",
+            ["Aim Target"] = "เป้าที่เล็ง",
+            ["Aim Target Info"] = "ข้อมูลเป้าที่เล็ง",
+            ["Crosshair = ตัวที่ใกล้เป้าเล็งบนจอที่สุด · Nearest = ตัวที่ใกล้โดรนที่สุด (ไม่ต้องหันกล้อง)"] = "Crosshair = enemy closest to the crosshair · Nearest = enemy closest to the drone (no need to turn the camera)",
+            ["Infinite Ammo"] = "กระสุนไม่จำกัด",
+            ["กระสุนไม่หมด ไม่ต้องรีโหลด (เฉพาะปืน · จรวด server นับแม็กเอง เลยไม่มีผลกับจรวด)"] = "Ammo never runs out, no reload (guns only · the server counts missile mags, so missiles aren't affected)",
+            ["Config"] = "การตั้งค่า",
+            ["CONFIGS"] = "การตั้งค่าที่บันทึกไว้",
+            ["Select Config"] = "เลือกการตั้งค่า",
+            ["(no configs saved)"] = "(ยังไม่มีการตั้งค่าที่บันทึก)",
+            ["Config Name"] = "ชื่อการตั้งค่า",
+            ["พิมพ์ชื่อใหม่แล้วกด Save As New Config · หรือเลือกจากรายการแล้วกด Load"] = "Type a new name and press Save As New Config · or pick one from the list and press Load",
+            ["Type or select a config name first."] = "พิมพ์หรือเลือกชื่อการตั้งค่าก่อน",
+            ["Save As New Config"] = "บันทึกเป็นการตั้งค่าใหม่",
+            ["คัดลอกค่าตอนนี้ไปเป็น config ชื่อที่พิมพ์ แล้วไอดีนี้ย้ายไปบันทึกอัตโนมัติลง config นั้นแทน (ชื่อซ้ำ = กด 2 ครั้ง)"] = "Copies the current settings into a config with the typed name; this account then auto-saves into it (existing name = click twice)",
+            ["Save failed."] = "บันทึกไม่สำเร็จ",
+            ["Load Config"] = "โหลดการตั้งค่า",
+            ["เปลี่ยนไอดีนี้ไปใช้ config ที่เลือก (บันทึกอัตโนมัติลงอันนั้นต่อ · สคริปต์รีโหลดตัวเอง · playback จะหยุด)"] = "Switches this account to the selected config (auto-saves into it · the script reloads itself · playback stops)",
+            ["Can't reload from here. Re-run the script to apply."] = "รีโหลดจากตรงนี้ไม่ได้ รันสคริปต์ใหม่เพื่อใช้ค่า",
+            ["Delete Config"] = "ลบการตั้งค่า",
+            ["ลบไฟล์ config ที่เลือก (กด 2 ครั้ง · ลบ config ที่ไอดีนี้ใช้อยู่ไม่ได้)"] = "Deletes the selected config file (click twice · can't delete the one this account is using)",
+            ["That config is active on this account. Load another one first."] = "ไอดีนี้ใช้การตั้งค่านี้อยู่ โหลดอันอื่นก่อน",
+            ["โหลดรายชื่อ config ใหม่"] = "Reload the config list",
+            ["Update Now"] = "อัปเดตเลย",
+            ["Check for a new version and install it"] = "เช็กเวอร์ชันใหม่และติดตั้ง",
+            ["Could not reach the version file. Try again later."] = "เช็กเวอร์ชันไม่ได้ ลองใหม่ภายหลัง",
+            ["Re-execute the script to get the new version."] = "รันสคริปต์ใหม่เพื่อรับเวอร์ชันใหม่",
+            ["Updating..."] = "กำลังอัปเดต...",
+            ["Stop All"] = "หยุดทั้งหมด",
+            ["หยุดอัด (บันทึกให้) + หยุดเล่น macro ทันที"] = "Stops recording (saves it) + stops playback right away",
+            ["Stopped recording / playback."] = "หยุดอัด / เล่นแล้ว",
+            ["Reset Results"] = "ล้างผลการเล่น",
+            ["ล้างสถิติ ชนะ/แพ้ ของ config นี้ (กด 2 ครั้ง)"] = "Clears the win / lose stats of this config (click twice)",
+            ["Click again within 4s to reset results."] = "กดอีกครั้งภายใน 4 วินาทีเพื่อล้างผล",
+            ["Results reset."] = "ล้างผลแล้ว",
+            ["PREFERENCES"] = "การตั้งค่าทั่วไป",
+            ["System & Theme"] = "ระบบและธีม",
+            ["Loaded. Record a run once, then Playback."] = "โหลดแล้ว อัดการเล่นหนึ่งรอบ แล้วกด Playback",
+            ["Loaded in Lobby. Saved macros are listed; join a match to Record / Playback."] = "โหลดในล็อบบี้แล้ว มาโครที่บันทึกไว้แสดงอยู่ · เข้าด่านเพื่ออัด / เล่น",
+        }, patterns = {
+            { "^Recorded skip %(wave (.-)%)$", "บันทึกการข้ามเวฟแล้ว (เวฟ %1)" },
+            { "^Recording '(.-)'%. Place / upgrade / sell normally%.$", "กำลังอัด '%1' วาง / อัป / ขาย ตามปกติ" },
+            { "^Saved '(.-)' %((%d+) steps%)%.$", "บันทึก '%1' แล้ว (%2 ขั้น)" },
+            { "^Save failed: (.*)$", "บันทึกไม่สำเร็จ: %1" },
+            { "^Macro '(.-)' not found%.$", "ไม่พบมาโคร '%1'" },
+            { "^Macro '(.-)' was recorded in place (%d+), this is (%d+)%. Not playing%.$", "มาโคร '%1' อัดในแมพ %2 แต่ตอนนี้อยู่แมพ %3 จึงไม่เล่น" },
+            { "^Playing '(.-)' %((%d+) steps%)%.$", "กำลังเล่น '%1' (%2 ขั้น)" },
+            { "^Selected '(.-)'%.$", "เลือก '%1' แล้ว" },
+            { "^Selected: (.+)$", "เลือกอยู่: %1" },
+            { "^Click again within 4s to delete '(.-)'%.$", "กดอีกครั้งภายใน 4 วินาทีเพื่อลบ '%1'" },
+            { "^Deleted config '(.-)'%.$", "ลบการตั้งค่า '%1' แล้ว" },
+            { "^Deleted '(.-)'%.$", "ลบ '%1' แล้ว" },
+            { "^Could not delete '(.-)'%.$", "ลบ '%1' ไม่ได้" },
+            { "^Voted (.+)%.$", "โหวต %1 แล้ว" },
+            { "^Webhook failed %((.-)%)$", "ส่งเว็บฮุคไม่สำเร็จ (%1)" },
+            { "^(%d+) players in this match, returning to Lobby%.%.%.$", "มี %1 คนในด่าน กำลังกลับล็อบบี้..." },
+            { "^Joining (.-) %((.-)%)%.%.%.$", "กำลังเข้า %1 (%2)..." },
+            { "^Override map: (.+)$", "บังคับด่าน: %1" },
+            { "^'(.-)' not offered, changing maps%.%.%.$", "ไม่มี '%1' ในตัวเลือก กำลังเปลี่ยนด่าน..." },
+            { "^'(.-)' not offered, no changes left%.$", "ไม่มี '%1' และเปลี่ยนด่านไม่ได้แล้ว" },
+            { "^Couldn't place (.-), skipped%.$", "วาง %1 ไม่ได้ ข้ามขั้นนี้" },
+            { "^Macro '(.-)' was recorded on (.-), this is (.-)%. Not playing%.$", "มาโคร '%1' อัดในด่าน %2 แต่ตอนนี้อยู่ด่าน %3 จึงไม่เล่น" },
+            { "^'(.-)' is already active and auto%-saved%.$", "'%1' ใช้อยู่และบันทึกอัตโนมัติแล้ว" },
+            { "^'(.-)' already exists%. Click again within 4s to overwrite%.$", "'%1' มีอยู่แล้ว กดอีกครั้งภายใน 4 วินาทีเพื่อเขียนทับ" },
+            { "^Saved '(.-)'%. This account now auto%-saves into it%.$", "บันทึก '%1' แล้ว ไอดีนี้จะบันทึกอัตโนมัติลงอันนี้" },
+            { "^Config '(.-)' not found%.$", "ไม่พบการตั้งค่า '%1'" },
+            { "^Loading '(.-)'%.%.%.$", "กำลังโหลด '%1'..." },
+            { "^⚠ '(.-)' is also active on (.-): both accounts will auto%-save into it%.$", "⚠ '%1' ถูกใช้ในไอดี %2 ด้วย ทั้งสองไอดีจะบันทึกลงไฟล์เดียวกัน" },
+            { "^Active %(auto save%): (.+)$", "ใช้อยู่ (บันทึกอัตโนมัติ): %1" },
+        },
+            cur = "en", idx = {},
+            src = setmetatable({}, { __mode = "k" }), shown = setmetatable({}, { __mode = "k" }),
+            srcP = setmetatable({}, { __mode = "k" }), shownP = setmetatable({}, { __mode = "k" }),
+            hooked = setmetatable({}, { __mode = "k" }),
+        }
+        for k, v in pairs(Lang.dict) do
+            Lang.idx[k] = v
+            if string.upper(k) ~= k then Lang.idx[string.upper(k)] = string.upper(v) end
+        end
+        function Lang.isThai(s) return s:find("\224[\184\185]") ~= nil end
+        function Lang.tr(s)
+            if type(s) ~= "string" or s == "" then return s end
+            if Lang.isThai(s) == (Lang.cur == "th") then return s end
+            local hit = Lang.idx[s]
+            if hit then return hit end
+            if Lang.cur ~= "th" then return s end
+            for _, p in ipairs(Lang.patterns) do
+                if s:find(p[1]) then return (s:gsub(p[1], p[2])) end
+            end
+            return s
+        end
+        function Lang.L(en, th) return Lang.cur == "th" and th or en end
+        function Lang.relabel(obj, prop, src, shown)
+            local text = obj[prop]
+            if shown[obj] ~= text then src[obj] = text end
+            local out = Lang.tr(src[obj])
+            if out ~= text then obj[prop] = out end
+            shown[obj] = out
+        end
+        function Lang.hook(obj)
+            if Lang.hooked[obj] then return end
+            if obj:IsA("TextBox") then
+                Lang.hooked[obj] = "PlaceholderText"
+                Lang.relabel(obj, "PlaceholderText", Lang.srcP, Lang.shownP)
+                obj:GetPropertyChangedSignal("PlaceholderText"):Connect(function()
+                    Lang.relabel(obj, "PlaceholderText", Lang.srcP, Lang.shownP)
+                end)
+            elseif obj:IsA("TextLabel") or obj:IsA("TextButton") then
+                Lang.hooked[obj] = "Text"
+                Lang.relabel(obj, "Text", Lang.src, Lang.shown)
+                obj:GetPropertyChangedSignal("Text"):Connect(function()
+                    Lang.relabel(obj, "Text", Lang.src, Lang.shown)
+                end)
+            end
+        end
+        function Lang.attach()
+            local host
+            for _, parent in ipairs({ (gethui and select(2, pcall(gethui))) or false, game:GetService("CoreGui") }) do
+                host = typeof(parent) == "Instance" and parent:FindFirstChild("StarHubUI_Host")
+                if host then break end
+            end
+            if not host then return end
+            for _, d in ipairs(Scan.query(host, "TextLabel, TextButton, TextBox")) do pcall(Lang.hook, d) end
+            local textClasses = { TextLabel = true, TextButton = true, TextBox = true }
+            host.DescendantAdded:Connect(function(d)
+                if textClasses[d.ClassName] then task.defer(pcall, Lang.hook, d) end
+            end)
+        end
+        function Lang.set(code)
+            Lang.cur = code == "th" and "th" or "en"
+            for obj, prop in pairs(Lang.hooked) do
+                if obj.Parent then
+                    if prop == "PlaceholderText" then pcall(Lang.relabel, obj, prop, Lang.srcP, Lang.shownP)
+                    else pcall(Lang.relabel, obj, prop, Lang.src, Lang.shown) end
+                end
+            end
+        end
+        local UI, Window
+        local function toast(text, dur)
+            if UI then
+                pcall(UI.Notify, UI, { Title = "NEXARA", Content = Lang.tr(text), Duration = dur or 3, Icon = LOGO })
+            end
+        end
+
+        local Updater = {
+            VERSION = "2.3.0",
+            VERSION_URL = "https://raw.githubusercontent.com/e51b0d0bb14363f89bfe7745098fad47/Azl/main/version_tdx.txt",
+            LOADER_URL = "",
+            CHECK_EVERY = 600,
+            scriptKey = rawget(genv, "script_key"),
+            notified = nil,
+        }
+        function Updater.say(text, dur) toast(text, dur) end
+        function Updater.parse(text)
+            local parts = {}
+            for n in tostring(text):gmatch("%d+") do parts[#parts + 1] = tonumber(n) end
+            return parts
+        end
+        function Updater.isNewer(remote, current)
+            local a, b = Updater.parse(remote), Updater.parse(current)
+            for i = 1, math.max(#a, #b) do
+                local x, y = a[i] or 0, b[i] or 0
+                if x ~= y then return x > y end
+            end
+            return false
+        end
+        function Updater.fetchLatest()
+            local body = fetch(Updater.VERSION_URL .. "?t=" .. tostring(os.time()))
+            return type(body) == "string" and body:match("^%s*(%d+[%d%.]*)") or nil
+        end
+        function Updater.check(manual)
+            local latest = Updater.fetchLatest()
+            if not latest then
+                if manual then Updater.say("Could not reach the version file. Try again later.", 4) end
+                return false
+            end
+            if not Updater.isNewer(latest, Updater.VERSION) then
+                if manual then Updater.say(Lang.L(("You are on the latest version (v%s)."):format(Updater.VERSION), ("ใช้เวอร์ชันล่าสุดอยู่แล้ว (v%s)"):format(Updater.VERSION)), 4) end
+                return false
+            end
+            if manual or Updater.notified ~= latest then
+                Updater.notified = latest
+                Updater.say(Lang.L(("New version v%s is out (you have v%s). Press Update Now to install."):format(latest, Updater.VERSION),
+                    ("มีเวอร์ชันใหม่ v%s (ตอนนี้ v%s) กด อัปเดตเลย เพื่อติดตั้ง"):format(latest, Updater.VERSION)), 8)
+            end
+            return true
+        end
+        function Updater.apply()
+            if Updater.LOADER_URL == "" then Updater.say("Re-execute the script to get the new version.", 5); return end
+            local compile = loadstring or load
+            local body = fetch(Updater.LOADER_URL)
+            local chunk, compileErr = nil, compile and "download failed" or "loadstring is not available here"
+            if body and compile then chunk, compileErr = compile(body, "=Nexara_Update") end
+            if not chunk then Updater.say(Lang.L("Update failed: ", "อัปเดตไม่สำเร็จ: ") .. tostring(compileErr), 5); return end
+            if Updater.scriptKey ~= nil then genv.script_key = Updater.scriptKey end
+            Updater.say("Updating...", 2)
+            task.spawn(function()
+                local ok, runErr = pcall(chunk)
+                if not ok then Updater.say(Lang.L("Update failed: ", "อัปเดตไม่สำเร็จ: ") .. tostring(runErr), 5) end
+            end)
+        end
+
+        local CONFIG_DIR = FOLDER .. "/TDX"
+        local AUTOLOAD_DIR = CONFIG_DIR .. "/AutoLoad"
+        local AUTOLOAD_PATH = AUTOLOAD_DIR .. "/" .. player.Name .. ".txt"
+        local function configPath(name) return CONFIG_DIR .. "/" .. cleanName(name) .. ".json" end
+        local function ensureConfigDir()
+            pcall(function()
+                if not isfolder(FOLDER) then makefolder(FOLDER) end
+                if not isfolder(CONFIG_DIR) then makefolder(CONFIG_DIR) end
+                if not isfolder(AUTOLOAD_DIR) then makefolder(AUTOLOAD_DIR) end
+            end)
+        end
+        local function readConfig(name)
+            local ok, d = pcall(function() return HttpService:JSONDecode(readfile(configPath(name))) end)
+            return ok and type(d) == "table" and d or nil
+        end
+        local function listConfigs()
+            ensureConfigDir()
+            local names = {}
+            pcall(function()
+                for _, f in ipairs(listfiles(CONFIG_DIR)) do
+                    local n = tostring(f):match("([^/\\]+)%.json$")
+                    if n then names[#names + 1] = n end
+                end
+            end)
+            table.sort(names)
+            return names
+        end
+        local function getAutoLoad()
+            local ok, n = pcall(function() return isfile(AUTOLOAD_PATH) and readfile(AUTOLOAD_PATH) or "" end)
+            n = ok and type(n) == "string" and n:gsub("%s+$", "") or ""
+            return n ~= "" and n or nil
+        end
+        local function setAutoLoad(name)
+            ensureConfigDir()
+            return pcall(writefile, AUTOLOAD_PATH, cleanName(name))
+        end
+        local function accountsUsing(name)
+            local out = {}
+            pcall(function()
+                for _, f in ipairs(listfiles(AUTOLOAD_DIR)) do
+                    local who = tostring(f):match("([^/\\]+)%.txt$")
+                    if who and who ~= player.Name then
+                        local n = tostring(readfile(f)):gsub("%s+$", "")
+                        if cleanName(n) == cleanName(name) then out[#out + 1] = who end
+                    end
+                end
+            end)
+            return out
+        end
+        pcall(function()
+            local old = FOLDER .. "/TDX_Config.json"
+            if isfile(old) and not isfile(configPath("old_config")) then
+                ensureConfigDir()
+                writefile(configPath("old_config"), readfile(old))
+            end
+        end)
+        local Config, activeName = {}, nil
+        do
+            activeName = cleanName(genv.AltZTDXLoadName or getAutoLoad() or player.Name)
+            genv.AltZTDXLoadName = nil
+            Config = readConfig(activeName) or {}
+            if getAutoLoad() ~= activeName then setAutoLoad(activeName) end
+        end
+        local function cfg(key, default)
+            local v = Config[key]
+            if v == nil or type(v) ~= type(default) then return default end
+            return v
+        end
+        local cfgDirty = false
+        local function saveCfg(key, value)
+            if Config[key] == value then return end
+            Config[key] = value
+            cfgDirty = true
+        end
+        local function storeCfg(owner, field, key)
+            return function(value)
+                owner[field] = value
+                saveCfg(key or field, value)
+            end
+        end
+        local function writeConfigNow()
+            cfgDirty = false
+            ensureConfigDir()
+            return pcall(function() writefile(configPath(activeName), HttpService:JSONEncode(Config)) end)
+        end
+        task.spawn(function()
+            while alive() do
+                if cfgDirty then writeConfigNow() end
+                task.wait(1)
+            end
+            if cfgDirty then writeConfigNow() end
+        end)
+
+        Lang.cur = cfg("lang", "en") == "th" and "th" or "en"
+        local State = {
+            macroName = cfg("macroName", "default"),
+            status = "Idle",
+            autoSkip = cfg("autoSkip", false),
+            stepDelay = cfg("stepDelay", 0.3),
+            autoPlay = cfg("autoPlay", false),
+            jitter = cfg("jitter", 1),
+        }
+
+        local Handles = { nameInput = nil, recordToggle = nil, playToggle = nil, refreshList = nil }
+        local Drone = { macroControlling = false }
+
+        local Rec = { active = false, steps = {}, idOf = {}, last = {}, nextId = 0, t0 = 0 }
+
+        local function snapshot()
+            local s = {}
+            for h, t in pairs(myTowers()) do
+                local aim = typeof(t.ManualAimPosition) == "Vector3" and t.ManualAimPosition or nil
+                s[h] = { type = t.Type, pos = towerPos(t), l1 = pathLevel(t, 1), l2 = pathLevel(t, 2), ctrl = t.FPSPosition ~= nil,
+                    q = tonumber(t.QueryTypeIndex), aim = aim, obj = t }
+            end
+            return s
+        end
+
+        local function towerDied(t)
+            if type(t) ~= "table" then return false end
+            if t.IsAlive == false then return true end
+            local ok, hp = pcall(function() return t.HealthHandler:GetHealth() end)
+            return ok and type(hp) == "number" and hp <= 0
+        end
+
+        local function push(step)
+            step.wave = getWave()
+            step.t = math.floor((os.clock() - Rec.t0) * 100) / 100
+            Rec.steps[#Rec.steps + 1] = step
+        end
+
+        local function pushPriority(id, q)
+            local last = Rec.steps[#Rec.steps]
+            if last and last.op == "priority" and last.id == id then
+                last.q = q
+                return
+            end
+            push({ op = "priority", id = id, q = q })
+        end
+
+        local function recordDiff(now)
+            for h, cur in pairs(now) do
+                local prev = Rec.last[h]
+                if not prev then
+                    Rec.nextId += 1
+                    Rec.idOf[h] = Rec.nextId
+                    local step = { op = "place", id = Rec.nextId, tower = cur.type, x = cur.pos.X, y = cur.pos.Y, z = cur.pos.Z, rot = 0, q = cur.q }
+                    if cur.aim then step.ax, step.ay, step.az = cur.aim.X, cur.aim.Y, cur.aim.Z end
+                    push(step)
+                    prev = { l1 = 0, l2 = 0, q = cur.q, aim = cur.aim }
+                end
+                if cur.aim and prev.aim and (cur.aim - prev.aim).Magnitude > 0.5 and Rec.idOf[h] then
+                    push({ op = "aim", id = Rec.idOf[h], x = cur.aim.X, y = cur.aim.Y, z = cur.aim.Z })
+                end
+                for path = 1, 2 do
+                    local d = cur["l" .. path] - prev["l" .. path]
+                    if d > 0 and Rec.idOf[h] then
+                        push({ op = "upgrade", id = Rec.idOf[h], path = path, count = d })
+                    end
+                end
+                if (cur.ctrl or false) ~= (prev.ctrl or false) and Rec.idOf[h] then
+                    push({ op = "control", id = Rec.idOf[h], on = cur.ctrl })
+                end
+                if cur.q and cur.q ~= prev.q and Rec.idOf[h] then
+                    pushPriority(Rec.idOf[h], cur.q)
+                end
+            end
+            for h, old in pairs(Rec.last) do
+                if not now[h] and Rec.idOf[h] then
+                    if not towerDied(old.obj) then push({ op = "sell", id = Rec.idOf[h] }) end
+                    Rec.idOf[h] = nil
+                end
+            end
+            Rec.last = now
+        end
+
+        local function needMatch()
+            if IN_MATCH then return false end
+            toast("ตอนนี้อยู่ใน Lobby: เข้าด่านแล้วรันสคริปต์อีกครั้งเพื่อ Record / Playback", 4)
+            return true
+        end
+
+        local function skipScreen()
+            return Gui.node(Gui.SKIPVOTE)
+        end
+        local skipConn, skipBtn
+        local function hookSkipButton()
+            local s = skipScreen()
+            local btn = s and s:FindFirstChild("AcceptButton", true)
+            if btn == skipBtn then return end
+            if skipConn then skipConn:Disconnect() end
+            skipBtn, skipConn = btn, nil
+            if btn then
+                skipConn = btn.Activated:Connect(function()
+                    if not Rec.active then return end
+                    local w = getWave()
+                    if Rec.skipWave == w then return end
+                    Rec.skipWave = w
+                    push({ op = "skip" })
+                    toast(("Recorded skip (wave %s)"):format(tostring(w)), 2)
+                end)
+            end
+        end
+
+        local function startRecording()
+            if Rec.active then return true end
+            if needMatch() then return false end
+            Rec.active = true
+            Rec.steps, Rec.idOf, Rec.last, Rec.nextId, Rec.t0 = {}, {}, {}, 0, os.clock()
+            Rec.skipWave = nil
+            recordDiff(snapshot())
+            State.status = "Recording"
+            toast("Recording '" .. cleanName(State.macroName) .. "'. Place / upgrade / sell normally.", 3)
+            task.spawn(function()
+                while alive() and Rec.active do
+                    pcall(function() recordDiff(snapshot()) end)
+                    pcall(hookSkipButton)
+                    task.wait(0.2)
+                end
+            end)
+            return true
+        end
+
+        local function stopRecording(save)
+            if not Rec.active then return end
+            Rec.active = false
+            State.status = "Idle"
+            if not save then return end
+            pcall(function() recordDiff(snapshot()) end)
+            if #Rec.steps == 0 then
+                toast("Nothing recorded, not saved.", 3)
+                return
+            end
+            ensureDir()
+            local path, name = macroPath(State.macroName)
+            local data = { version = 2, placeId = game.PlaceId, map = workspace:GetAttribute("MapName"), created = os.time(), steps = Rec.steps }
+            local ok, err = pcall(function() writefile(path, HttpService:JSONEncode(data)) end)
+            if ok then
+                toast(("Saved '%s' (%d steps)."):format(name, #Rec.steps), 4)
+                if Handles.refreshList then Handles.refreshList() end
+            else
+                toast("Save failed: " .. tostring(err), 5)
+            end
+        end
+
+        local Play = { active = false, index = 0, total = 0, run = 0 }
+
+        local function waitUntil(cond)
+            while alive() and Play.active and not cond() do task.wait(0.2) end
+            return alive() and Play.active
+        end
+
+        local function jitterPos(x, y, z)
+            local r = math.clamp(tonumber(State.jitter) or 0, 0, 1)
+            if r <= 0 then return Vector3.new(x, y, z) end
+            local a = math.random() * 2 * math.pi
+            local d = math.sqrt(math.random()) * r
+            return Vector3.new(x + math.cos(a) * d, y, z + math.sin(a) * d)
+        end
+
+        local TowerInfo = { cache = {} }
+        function TowerInfo.get(name)
+            local hit = TowerInfo.cache[name]
+            if hit then return hit end
+            local entry = { cost = nil, manualAim = false }
+            pcall(function()
+                local conf = require(ReplicatedStorage.TDX_Shared.Common.ResourceManager).GetTowerConfig(name)
+                entry.manualAim = conf.ManualAiming == true
+                entry.cost = tonumber(conf.UpgradePathData.BaseLevelData.Cost)
+            end)
+            TowerInfo.cache[name] = entry
+            return entry
+        end
+        function TowerInfo.fallbackAim(pos)
+            local best, bestDist = nil, math.huge
+            pcall(function()
+                for _, node in ipairs(workspace.Game.Map.Path:GetChildren()) do
+                    if node:IsA("BasePart") then
+                        local dist = ((node.Position - pos) * Vector3.new(1, 0, 1)).Magnitude
+                        if dist < bestDist then best, bestDist = node.Position, dist end
+                    end
+                end
+            end)
+            return best
+        end
+        function TowerInfo.aimFor(step)
+            if step.ax then return Vector3.new(step.ax, step.ay, step.az) end
+            if not TowerInfo.get(step.tower).manualAim then return nil end
+            return TowerInfo.fallbackAim(Vector3.new(step.x, step.y, step.z))
+        end
+
+        local PLACE_GIVE_UP = 20
+        local function doPlace(step, map, timeout)
+            local deadline = timeout and (os.clock() + timeout)
+            local info, aim, fails = TowerInfo.get(step.tower), TowerInfo.aimFor(step), 0
+            while alive() and Play.active and (not deadline or os.clock() < deadline) do
+                local pos = jitterPos(step.x, step.y, step.z)
+                local before = myTowers()
+                local ok, placed
+                if aim then
+                    ok, placed = pcall(PlaceTower.InvokeServer, PlaceTower, os.clock(), step.tower, pos, step.rot or 0, aim)
+                else
+                    ok, placed = pcall(PlaceTower.InvokeServer, PlaceTower, os.clock(), step.tower, pos, step.rot or 0)
+                end
+                if ok and placed then
+                    for _ = 1, 30 do
+                        for h, t in pairs(myTowers()) do
+                            if not before[h] and t.Type == step.tower then
+                                map[step.id] = h
+                                return true
+                            end
+                        end
+                        task.wait(0.1)
+                    end
+                end
+                if not info.cost or getCash() >= info.cost then fails += 1 end
+                if fails >= PLACE_GIVE_UP then
+                    warn(("[Nexara macro] could not place %s at %.1f, %.1f, %.1f, skipped"):format(step.tower, step.x, step.y, step.z))
+                    toast(("Couldn't place %s, skipped."):format(step.tower), 3)
+                    return false
+                end
+                task.wait(0.5)
+            end
+            return false
+        end
+
+        local function doAim(step, map)
+            local h = map[step.id]
+            local remote = Remotes and Remotes:FindFirstChild("RetargetTower")
+            if not (h and remote and myTowers()[h]) then return false end
+            local ok, done = pcall(remote.InvokeServer, remote, h, Vector3.new(step.x, step.y, step.z))
+            return ok and done and true or false
+        end
+
+        local function doUpgrade(step, map)
+            local h = map[step.id]
+            local t = h and myTowers()[h]
+            if not t then return false end
+            local target = pathLevel(t, step.path) + (step.count or 1)
+            while alive() and Play.active do
+                t = myTowers()[h]
+                if not t then return false end
+                local lvl = pathLevel(t, step.path)
+                if lvl >= target then return true end
+                pcall(UpgradeRequest.FireServer, UpgradeRequest, h, step.path, 1)
+                local deadline = os.clock() + 1.5
+                while os.clock() < deadline and alive() and Play.active do
+                    local nt = myTowers()[h]
+                    if not nt or pathLevel(nt, step.path) > lvl then break end
+                    task.wait(0.1)
+                end
+                task.wait(0.15)
+            end
+            return false
+        end
+
+        local function doSell(step, map)
+            local h = map[step.id]
+            if h and myTowers()[h] then pcall(SellTower.FireServer, SellTower, h) end
+            map[step.id] = nil
+            return true
+        end
+
+        local DCtl = {}
+        local function dcMods()
+            if DCtl.ok == nil then
+                DCtl.ok = pcall(function()
+                    local FPH = Client.UserInputHandler:WaitForChild("FirstPersonHandler", 5)
+                    DCtl.AM = require(FPH.FirstPersonAttackManager)
+                    DCtl.Stop = require(ReplicatedStorage.TDX_Shared.Common.BindableHandler).GetEvent("StopTowerDirectControl")
+                end)
+            end
+            return DCtl.ok
+        end
+        local function inGame(fn, ...)
+            local args = table.pack(...)
+            local ok = false
+            task.spawn(function()
+                if setthreadidentity then pcall(setthreadidentity, 2) end
+                ok = pcall(fn, table.unpack(args, 1, args.n))
+            end)
+            return ok
+        end
+        local function controlledHash()
+            for h, t in pairs(myTowers()) do
+                if t.FPSPosition ~= nil then return h end
+            end
+            return nil
+        end
+        local function releaseControl()
+            Drone.macroControlling = false
+            if not dcMods() then return end
+            inGame(DCtl.AM.ToggleTryAttacking, false)
+            if controlledHash() then inGame(function() DCtl.Stop:Fire() end) end
+        end
+        local function doControl(step, map)
+            local h = map[step.id]
+            if not step.on then
+                if Drone.macroControlling or (h and controlledHash() == h) then releaseControl() end
+                return true
+            end
+            if not dcMods() then return false end
+            local deadline = os.clock() + 30
+            while alive() and Play.active and os.clock() < deadline do
+                local t = h and myTowers()[h]
+                if not t then return false end
+                if t.FPSPosition ~= nil then
+                    Drone.macroControlling = true
+                    return true
+                end
+                local cur = controlledHash()
+                if cur and cur ~= h then releaseControl(); task.wait(0.5) end
+                local a
+                pcall(function() a = t.AbilityHandler:GetAbility("DirectControl") end)
+                local ok, can = pcall(function() return a and a:CanUse() end)
+                if ok and can and t.FPSPosition == nil then
+                    inGame(a.Use, a)
+                    local waitUntil2 = os.clock() + 2
+                    while os.clock() < waitUntil2 and t.FPSPosition == nil do task.wait(0.1) end
+                else
+                    task.wait(0.3)
+                end
+            end
+            return false
+        end
+        task.spawn(function()
+            if not IN_MATCH then return end
+            while alive() do
+                if Drone.macroControlling then
+                    if controlledHash() and dcMods() then
+                        inGame(DCtl.AM.ToggleTryAttacking, true)
+                    else
+                        Drone.macroControlling = false
+                    end
+                end
+                task.wait(0.3)
+            end
+        end)
+
+        local function doSkip(step)
+            local deadline = os.clock() + 15
+            while alive() and Play.active and os.clock() < deadline do
+                if step.wave and getWave() > step.wave then return false end
+                local s = skipScreen()
+                if s and s.Visible then
+                    if SkipWaveVote then pcall(SkipWaveVote.FireServer, SkipWaveVote, true) end
+                    return true
+                end
+                task.wait(0.1)
+            end
+            return false
+        end
+
+        local function doPriority(step, map)
+            local h = map[step.id]
+            local t = h and myTowers()[h]
+            if not (t and ChangeQueryType and step.q) then return false end
+            if t.QueryTypeIndex == step.q then return true end
+            pcall(ChangeQueryType.FireServer, ChangeQueryType, h, step.q)
+            inGame(function() t:SetQueryTypeIndex(step.q) end)
+            return true
+        end
+
+        local function stopPlayback()
+            if Drone.macroControlling then releaseControl() end
+            Play.active = false
+            if not Rec.active then State.status = "Idle" end
+        end
+
+        local function startPlayback()
+            if Play.active then return true end
+            if needMatch() then return false end
+            local name = cleanName(State.macroName)
+            local data = readMacro(name)
+            if not data then
+                toast("Macro '" .. name .. "' not found.", 4)
+                return false
+            end
+            local recordedPlace = tonumber(data.placeId)
+            if not data.map and recordedPlace and recordedPlace ~= game.PlaceId then
+                toast(("Macro '%s' was recorded in place %d, this is %d. Not playing."):format(name, recordedPlace, game.PlaceId), 5)
+                return false
+            end
+            Play.run += 1
+            local run = Play.run
+            Play.active, Play.index, Play.total = true, 0, #data.steps
+            State.status = "Playing " .. name
+            toast(("Playing '%s' (%d steps)."):format(name, #data.steps), 3)
+            local map = {}
+            local function running() return alive() and Play.active and Play.run == run end
+            local function runStep(step)
+                if step.op == "place" then
+                    if doPlace(step, map) and step.q then doPriority(step, map) end
+                elseif step.op == "upgrade" then
+                    doUpgrade(step, map)
+                elseif step.op == "sell" then
+                    doSell(step, map)
+                elseif step.op == "control" then
+                    doControl(step, map)
+                elseif step.op == "priority" then
+                    doPriority(step, map)
+                elseif step.op == "aim" then
+                    doAim(step, map)
+                end
+            end
+            task.spawn(function()
+                waitUntil(function() return not mapVoteOpen() and workspace:GetAttribute("MapName") ~= nil end)
+                local curMap = workspace:GetAttribute("MapName")
+                if running() and data.map and curMap ~= data.map then
+                    toast(("Macro '%s' was recorded on %s, this is %s. Not playing."):format(name, tostring(data.map), tostring(curMap)), 5)
+                    stopPlayback()
+                    if Handles.playToggle then pcall(Handles.playToggle.Set, false) end
+                    return
+                end
+                for i, step in ipairs(data.steps) do
+                    if not running() then break end
+                    Play.index = i
+                    if not waitUntil(function() return getWave() >= (step.wave or 0) end) then break end
+                    if step.op == "skip" then
+                        doSkip(step)
+                    else
+                        local ok, err = pcall(runStep, step)
+                        if not ok then warn("[Nexara macro] step " .. i .. ": " .. tostring(err)) end
+                    end
+                    task.wait(State.stepDelay)
+                end
+                if running() then
+                    toast("Macro finished.", 3)
+                    Play.active = false
+                    State.status = "Idle"
+                    if Handles.playToggle then pcall(Handles.playToggle.Set, false) end
+                end
+            end)
+            return true
+        end
+
+        local function resetData()
+            stopRecording(false)
+            stopPlayback()
+            Play.index, Play.total = 0, 0
+            Rec.steps, Rec.idOf, Rec.last, Rec.nextId = {}, {}, {}, 0
+            State.status = "Idle"
+            if Handles.recordToggle and Handles.recordToggle.Get() then pcall(Handles.recordToggle.Set, false) end
+            if Handles.playToggle and Handles.playToggle.Get() then pcall(Handles.playToggle.Set, false) end
+            toast("Data reset. Recording / playback stopped and cleared.", 3)
+        end
+
+
+        task.spawn(function()
+            if not IN_MATCH then return end
+            local voted = false
+            while alive() do
+                if State.autoSkip and SkipWaveVote then
+                    if Gui.visible(Gui.SKIPVOTE) then
+                        if not voted then
+                            voted = true
+                            pcall(SkipWaveVote.FireServer, SkipWaveVote, true)
+                        end
+                    else
+                        voted = false
+                    end
+                end
+                task.wait(0.5)
+            end
+        end)
+
+        if hadSession then
+            for _, parent in ipairs({ (gethui and select(2, pcall(gethui))) or false, CoreGui }) do
+                local old = typeof(parent) == "Instance" and parent:FindFirstChild("StarHubUI_Host")
+                if old then pcall(old.Destroy, old) end
+            end
+        end
+
+        local WindowFit = {}
+        function WindowFit.isTouch()
+            local UIS = game:GetService("UserInputService")
+            return UIS.TouchEnabled and not (UIS.KeyboardEnabled and UIS.MouseEnabled)
+        end
+        function WindowFit.phoneScale()
+            local cam = workspace.CurrentCamera
+            local vp = cam and cam.ViewportSize or Vector2.new(800, 400)
+            return math.clamp(math.min(vp.X * 0.62 / 720, vp.Y * 0.72 / 485), 0.45, 0.75)
+        end
+        function WindowFit.shrink(main)
+            local scale = typeof(main) == "Instance" and main:FindFirstChildOfClass("UIScale")
+            if not scale then return end
+            local written
+            local function apply()
+                local v = scale.Scale
+                if written and math.abs(v - written) <= 0.0005 then return end
+                local factor = (v >= 0.8 and v <= 1) and v or 1
+                written = factor * WindowFit.phoneScale()
+                scale.Scale = written
+            end
+            apply()
+            scale:GetPropertyChangedSignal("Scale"):Connect(apply)
+        end
+        function WindowFit.keepOnScreen(btn)
+            local cam = workspace.CurrentCamera
+            if not cam then return end
+            local vp, ap, sz = cam.ViewportSize, btn.AbsolutePosition, btn.AbsoluteSize
+            local dx = math.clamp(ap.X, 0, math.max(0, vp.X - sz.X)) - ap.X
+            local dy = math.clamp(ap.Y, 0, math.max(0, vp.Y - sz.Y)) - ap.Y
+            if dx ~= 0 or dy ~= 0 then btn.Position = btn.Position + UDim2.fromOffset(dx, dy) end
+        end
+        function WindowFit.setInteractable(hit, on)
+            pcall(function() hit.Interactable = on end)
+        end
+        function WindowFit.dragToggle(btn, onMoved)
+            local UIS = game:GetService("UserInputService")
+            local hit = btn:FindFirstChild("HitboxButton")
+            if not hit then return end
+            pcall(function()
+                for _, c in ipairs(getconnections(btn.InputBegan)) do c:Disable() end
+            end)
+            local drag
+            hit.InputBegan:Connect(function(inp)
+                local kind = inp.UserInputType
+                if kind ~= Enum.UserInputType.MouseButton1 and kind ~= Enum.UserInputType.Touch then return end
+                drag = { input = inp, start = inp.Position, pos = btn.Position, moved = false }
+            end)
+            UIS.InputChanged:Connect(function(inp)
+                if not drag or not btn.Parent then return end
+                local mouse = drag.input.UserInputType == Enum.UserInputType.MouseButton1
+                if inp ~= drag.input and not (mouse and inp.UserInputType == Enum.UserInputType.MouseMovement) then return end
+                local delta = inp.Position - drag.start
+                if not drag.moved and delta.Magnitude < 6 then return end
+                if not drag.moved then drag.moved = true; WindowFit.setInteractable(hit, false) end
+                local p = drag.pos
+                btn.Position = UDim2.new(p.X.Scale, p.X.Offset + delta.X, p.Y.Scale, p.Y.Offset + delta.Y)
+            end)
+            UIS.InputEnded:Connect(function(inp)
+                if not drag or inp.UserInputType ~= drag.input.UserInputType then return end
+                local moved = drag.moved
+                drag = nil
+                if not moved then return end
+                task.delay(0.1, WindowFit.setInteractable, hit, true)
+                WindowFit.keepOnScreen(btn)
+                if onMoved then onMoved(btn.Position) end
+            end)
+        end
+        function WindowFit.apply(win, saved, save)
+            if type(win) ~= "table" then return end
+            if WindowFit.isTouch() and not win.kit then WindowFit.shrink(win.MainWindow) end
+            local btn = win.FloatingSquircle
+            if typeof(btn) ~= "Instance" then return end
+            if type(saved) == "table" and #saved == 4 then
+                btn.Position = UDim2.new(saved[1], saved[2], saved[3], saved[4])
+                task.defer(WindowFit.keepOnScreen, btn)
+            end
+            WindowFit.dragToggle(btn, function(pos)
+                if save then save({ pos.X.Scale, pos.X.Offset, pos.Y.Scale, pos.Y.Offset }) end
+            end)
+        end
+
+        UI = loadStarHub()
+        Window = UI:CreateWindow({
+            Title = "Nexara", SubTitle = IN_MATCH and "Tower Defense X" or "Tower Defense X (Lobby)", Size = UDim2.fromOffset(720, 485),
+            ToggleKey = Enum.KeyCode.RightControl, Logo = LOGO,
+        })
+        WindowFit.apply(Window, cfg("toggleBtnPos", {}), function(pos) saveCfg("toggleBtnPos", pos) end)
+        Window:AddNavHeader("MODULES", 1)
+        local Dash = { matchStart = os.clock(), fps = 60 }
+        local function buildNativeDash(live, macroBox, session)
+            Dash.stat = {
+                status = live:Stat({ Title = "Status", Icon = "activity" }),
+                wave = live:Stat({ Title = "Wave", Icon = "flag" }),
+                cash = live:Stat({ Title = "Cash", Icon = "gift" }),
+                time = live:Stat({ Title = "Match Time", Icon = "timer" }),
+                towers = live:Stat({ Title = "Towers", Icon = "castle" }),
+                macro = macroBox:Stat({ Title = "Selected", Icon = "folder" }),
+                progress = macroBox:Progress({ Title = "Progress", Desc = "ขั้นที่เล่นไปแล้ว / ทั้งหมด", Icon = "play" }),
+                results = session:Stat({ Title = "Results", Icon = "trophy" }),
+                winrate = session:Progress({ Title = "Win Rate", Icon = "target" }),
+                perf = session:Stat({ Title = "FPS · Ping", Icon = "monitor" }),
+                features = session:Paragraph({ Title = "Active Features", Desc = "-" }),
+            }
+        end
+        do
+            local dashTab = Window:CreateTab({ Title = "Dashboard", IconId = UI.Icons.Dashboard, BadgeText = "TDX", LayoutOrder = 2 })
+            local live = dashTab:CreateGroupBox("Left", "LIVE MATCH", nil, UI.Icons.Dashboard)
+            local macroBox = dashTab:CreateGroupBox("Left", "MACRO", nil, UI.Icons.Refresh)
+            local session = dashTab:CreateGroupBox("Right", "SESSION", nil, UI.Icons.Bell)
+            Dash.quick = dashTab:CreateGroupBox("Right", "QUICK", nil, UI.Icons.Zap)
+            if live.group then
+                buildNativeDash(live.group, macroBox.group, session.group)
+            else
+                local function dashRow(box, title, icon)
+                    local row = box:AddActionRow(title, "...", icon)
+                    local labels = {}
+                    for _, c in ipairs(row and row:GetChildren() or {}) do
+                        if c:IsA("TextLabel") then labels[#labels + 1] = c end
+                    end
+                    return { title = labels[1], desc = labels[2] }
+                end
+                Dash.status = dashRow(live, "Status", UI.Icons.Dashboard)
+                Dash.match = dashRow(live, "Match", UI.Icons.Zap)
+                Dash.towers = dashRow(live, "Towers", UI.Icons.Zap)
+                Dash.macro = dashRow(macroBox, "Macro", UI.Icons.Refresh)
+                Dash.results = dashRow(session, "Results", UI.Icons.Check)
+                Dash.perf = dashRow(session, "Performance", UI.Icons.Settings)
+                Dash.features = dashRow(session, "Active Features", UI.Icons.Check)
+            end
+        end
+        local function setDashRow(r, title, desc)
+            if not r then return end
+            if r.title and r.title.Text ~= title then r.title.Text = title end
+            if r.desc and r.desc.Text ~= desc then r.desc.Text = desc end
+        end
+        local tab = Window:CreateTab({ Title = "Macro", IconId = UI.Icons.Zap, BadgeText = "TDX", LayoutOrder = 3 })
+
+        local recBox = tab:CreateGroupBox("Left", "RECORD", nil, UI.Icons.Zap)
+        Handles.nameInput = recBox:AddInput("Macro Name", "ชื่อ macro (ใช้ทั้งตอนอัดและตอนเล่น)", State.macroName, function(v)
+            State.macroName = v
+            saveCfg("macroName", tostring(v))
+        end)
+        Handles.recordToggle = recBox:AddToggle("Record", "เปิด = เริ่มอัด (วาง / อัป / ขาย ตามปกติ) · ปิด = หยุดแล้วบันทึก", false, function(on)
+            if on then
+                if Play.active then
+                    toast("Stop playback first.", 3)
+                    task.defer(function() pcall(Handles.recordToggle.Set, false) end)
+                    return
+                end
+                if not startRecording() then
+                    task.defer(function() pcall(Handles.recordToggle.Set, false) end)
+                end
+            else
+                stopRecording(true)
+            end
+        end)
+        recBox:AddActionRow("Reset Data", "หยุดอัด/เล่นทั้งหมด แล้วล้างข้อมูลที่อัดค้างไว้ (ไม่ลบไฟล์ที่บันทึกแล้ว)", UI.Icons.Refresh, function()
+            resetData()
+        end)
+
+        local playBox = tab:CreateGroupBox("Right", "PLAYBACK", nil, UI.Icons.Refresh)
+        Handles.playToggle = playBox:AddToggle("Playback", "เล่น macro ที่เลือก (รอ wave + เงินให้พอก่อนทำแต่ละขั้น)", false, function(on)
+            if on then
+                if Rec.active then
+                    toast("Stop recording first.", 3)
+                    task.defer(function() pcall(Handles.playToggle.Set, false) end)
+                    return
+                end
+                if not startPlayback() then
+                    task.defer(function() pcall(Handles.playToggle.Set, false) end)
+                end
+            else
+                stopPlayback()
+            end
+        end)
+        playBox:AddToggle("Auto Playback", "เข้าด่านแล้วเล่น macro ที่เลือกให้เองทันที (ใช้คู่กับ autoexec)", State.autoPlay, storeCfg(State, "autoPlay"))
+        playBox:AddSlider("Step Delay", 0, 2, State.stepDelay, "SEC", storeCfg(State, "stepDelay"))
+        playBox:AddSlider("Place Jitter", 0, 1, State.jitter, "STUD", storeCfg(State, "jitter"))
+        local statusRow = playBox:AddActionRow("Status: Idle", "", UI.Icons.Dashboard)
+        local statusLabel = statusRow and statusRow:FindFirstChildWhichIsA("TextLabel", true)
+
+        local DROPDOWN_TITLE = "Select Macro"
+        local NO_MACROS = "(ยังไม่มี macro)"
+        local dropdownRow
+        local function findRowByTitle(title)
+            local want = string.upper(title)
+            for _, parent in ipairs({ (gethui and select(2, pcall(gethui))) or false, CoreGui }) do
+                local host = typeof(parent) == "Instance" and parent:FindFirstChild("StarHubUI_Host")
+                if host then
+                    for _, d in ipairs(Scan.query(host, "TextLabel")) do
+                        if d:IsA("TextLabel") and (d.Text == want or Lang.src[d] == want) and d.Parent and d.Parent:IsA("Frame") then
+                            return d.Parent
+                        end
+                    end
+                end
+            end
+            return nil
+        end
+        local savedBox = tab:CreateGroupBox("Left", "SAVED MACROS", nil, UI.Icons.Bell)
+        local infoRow
+        local function macroInfo(name)
+            local data = readMacro(name)
+            if not data then return Lang.L("File is broken / unreadable", "ไฟล์เสีย / อ่านไม่ได้") end
+            local maxWave = 0
+            for _, s in ipairs(data.steps) do maxWave = math.max(maxWave, tonumber(s.wave) or 0) end
+            local place = tonumber(data.placeId)
+            local lock = not place and Lang.L(" · not map-locked", " · ไม่ล็อกแมพ")
+                or (IN_MATCH and place ~= game.PlaceId) and Lang.L(" · ⚠ recorded on map %d (can't play here)", " · ⚠ อัดในแมพ %d (ใช้ในแมพนี้ไม่ได้)"):format(place)
+                or Lang.L(" · locked to map %d", " · ล็อกแมพ %d"):format(place)
+            return Lang.L("%d steps · up to wave %d%s", "%d ขั้น · ถึงเวฟ %d%s"):format(#data.steps, maxWave, lock)
+        end
+        local function buildInfoRow(names)
+            if infoRow then pcall(infoRow.Destroy, infoRow); infoRow = nil end
+            if #names == 0 then
+                infoRow = savedBox:AddActionRow("No macros saved yet", "อัด macro แล้วจะขึ้นในช่อง Select Macro", UI.Icons.Bell)
+            else
+                local name = cleanName(State.macroName)
+                infoRow = savedBox:AddActionRow("Selected: " .. name, macroInfo(name), UI.Icons.Check)
+            end
+            if infoRow then infoRow.LayoutOrder = -1 end
+        end
+        local function buildMacroDropdown()
+            if dropdownRow then pcall(dropdownRow.Destroy, dropdownRow); dropdownRow = nil end
+            local names = listMacros()
+            local current = cleanName(State.macroName)
+            if #names > 0 and not table.find(names, current) then
+                current = names[1]
+                State.macroName = current
+                if Handles.nameInput then Handles.nameInput.Text = current end
+            end
+            local options = #names > 0 and names or { NO_MACROS }
+            savedBox:AddDropdown(DROPDOWN_TITLE, options, #names > 0 and current or NO_MACROS, function(v)
+                if v == NO_MACROS then return end
+                State.macroName = v
+                saveCfg("macroName", v)
+                if Handles.nameInput then Handles.nameInput.Text = v end
+                buildInfoRow(listMacros())
+                toast("Selected '" .. v .. "'.", 2)
+            end)
+            dropdownRow = findRowByTitle(DROPDOWN_TITLE)
+            if dropdownRow then dropdownRow.LayoutOrder = -2 end
+            buildInfoRow(names)
+        end
+        Handles.rebuildDropdown = buildMacroDropdown
+
+        local pendingDelete, pendingAt = nil, 0
+        local function refreshList()
+            buildMacroDropdown()
+        end
+        Handles.refreshList = refreshList
+        savedBox:AddActionRow("Refresh List", "โหลดรายชื่อ macro ที่บันทึกไว้ใหม่", UI.Icons.Refresh, refreshList)
+        savedBox:AddActionRow("Delete Selected Macro", "ลบไฟล์ macro ตามชื่อที่เลือก (กด 2 ครั้งเพื่อยืนยัน)", UI.Icons.Refresh, function()
+            local path, name = macroPath(State.macroName)
+            if pendingDelete ~= name or os.clock() - pendingAt > 4 then
+                pendingDelete, pendingAt = name, os.clock()
+                toast("Click again within 4s to delete '" .. name .. "'.", 4)
+                return
+            end
+            pendingDelete = nil
+            local ok = pcall(delfile, path)
+            toast(ok and ("Deleted '" .. name .. "'.") or ("Could not delete '" .. name .. "'."), 3)
+            refreshList()
+        end)
+        refreshList()
+
+
+        local Util = { autoAbility = cfg("autoAbility", false), autoSpeed = cfg("autoSpeed", false),
+            delAnim = cfg("delAnim", false), delVfx = false, vfxConn = nil }
+
+        local Streamer = { on = cfg("streamerMode", false), ALIAS = "Nexara", DISCORD = "https://discord.gg/nexara",
+            orig = setmetatable({}, { __mode = "k" }) :: any, conns = {} }
+        function Streamer.who()
+            return Streamer.on and Streamer.ALIAS or player.Name
+        end
+        function Streamer.names()
+            local list = {}
+            for _, n in ipairs({ player.DisplayName, player.Name }) do
+                if type(n) == "string" and #n >= 3 and n ~= Streamer.ALIAS and not table.find(list, n) then list[#list + 1] = n end
+            end
+            table.sort(list, function(a, b) return #a > #b end)
+            return list
+        end
+        function Streamer.mask(text)
+            if type(text) ~= "string" or text == "" then return text end
+            for _, n in ipairs(Streamer.names()) do
+                local pat = n:gsub("[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0")
+                text = text:gsub(pat, Streamer.ALIAS)
+            end
+            return text
+        end
+        function Streamer.apply(inst)
+            if not (inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox")) then return end
+            local ok, cur = pcall(function() return inst.Text end)
+            if not ok then return end
+            local masked = Streamer.mask(cur)
+            if masked == cur then return end
+            Streamer.orig[inst] = cur
+            pcall(function() inst.Text = masked end)
+        end
+        function Streamer.roots()
+            local list = { player:FindFirstChildOfClass("PlayerGui"), workspace }
+            pcall(function() list[#list + 1] = game:GetService("CoreGui") end)
+            return list
+        end
+        function Streamer.sweep()
+            for _, root in ipairs(Streamer.roots()) do
+                for _, d in ipairs(Scan.query(root, "TextLabel, TextButton, TextBox")) do pcall(Streamer.apply, d) end
+            end
+            local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+            if hum and hum.DisplayName ~= Streamer.ALIAS then
+                Streamer.humName = Streamer.humName or hum.DisplayName
+                pcall(function() hum.DisplayName = Streamer.ALIAS end)
+            end
+        end
+        function Streamer.restore()
+            for inst, text in pairs(Streamer.orig) do
+                pcall(function() if inst.Parent then inst.Text = text end end)
+            end
+            table.clear(Streamer.orig)
+            local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+            if hum and Streamer.humName then pcall(function() hum.DisplayName = Streamer.humName end) end
+            Streamer.humName = nil
+        end
+        function Streamer.disconnect()
+            for _, c in ipairs(Streamer.conns) do pcall(c.Disconnect, c) end
+            table.clear(Streamer.conns)
+        end
+        function Streamer.watch()
+            Streamer.disconnect()
+            for _, root in ipairs(Streamer.roots()) do
+                local ok, c = pcall(function()
+                    return root.DescendantAdded:Connect(function(d) task.defer(pcall, Streamer.apply, d) end)
+                end)
+                if ok and c then Streamer.conns[#Streamer.conns + 1] = c end
+            end
+            Streamer.conns[#Streamer.conns + 1] = player.CharacterAdded:Connect(function()
+                Streamer.humName = nil
+                task.wait(1)
+                if Streamer.on then pcall(Streamer.sweep) end
+            end)
+        end
+        function Streamer.set(on)
+            Streamer.on = on
+            saveCfg("streamerMode", on)
+            if on then
+                Streamer.watch()
+                pcall(Streamer.sweep)
+            else
+                Streamer.disconnect()
+                Streamer.restore()
+            end
+        end
+        onClose(function() Streamer.disconnect(); Streamer.restore() end)
+        task.spawn(function()
+            if Streamer.on then Streamer.watch() end
+            while alive() do
+                if Streamer.on then pcall(Streamer.sweep) end
+                task.wait(2)
+            end
+        end)
+        local Box = {}
+        do
+            local joinTab = Window:CreateTab({ Title = "Join", IconId = UI.Icons.Refresh, BadgeText = "TDX", LayoutOrder = 4 })
+            Box.join = joinTab:CreateGroupBox("Left", "LOBBY AUTO JOIN", nil, UI.Icons.Refresh)
+            Box.event = joinTab:CreateGroupBox("Left", "EVENT", nil, UI.Icons.Zap)
+            Box.preset = joinTab:CreateGroupBox("Right", "TOWER PRESET", nil, UI.Icons.Check)
+            Box.map = joinTab:CreateGroupBox("Right", "MAP VOTE", nil, UI.Icons.Refresh)
+            local matchTab = Window:CreateTab({ Title = "Match", IconId = UI.Icons.Dashboard, BadgeText = "TDX", LayoutOrder = 4 })
+            Box.match = matchTab:CreateGroupBox("Left", "MATCH", nil, UI.Icons.Dashboard)
+            Box.farm = matchTab:CreateGroupBox("Left", "FARM", nil, UI.Icons.Zap)
+            Box.hook = matchTab:CreateGroupBox("Right", "WEBHOOK", nil, UI.Icons.Bell)
+            local towerTab = Window:CreateTab({ Title = "Towers", IconId = UI.Icons.Zap, BadgeText = "TDX", LayoutOrder = 5 })
+            Box.droneAim = towerTab:CreateGroupBox("Left", "DRONE AIM", nil, UI.Icons.Zap)
+            Box.ability = towerTab:CreateGroupBox("Right", "ABILITY", nil, UI.Icons.Zap)
+            Box.droneFire = towerTab:CreateGroupBox("Right", "DRONE FIRE", nil, UI.Icons.Settings)
+            local perfTab = Window:CreateTab({ Title = "Performance", IconId = UI.Icons.Settings, BadgeText = "TDX", LayoutOrder = 6 })
+            Box.graphics = perfTab:CreateGroupBox("Left", "GRAPHICS", nil, UI.Icons.Settings)
+            Box.screen = perfTab:CreateGroupBox("Right", "SCREEN", nil, UI.Icons.Dashboard)
+        end
+
+        local MANUAL_FLAGS = { "IsManualAimRetargeting", "IsManualAimAtPath", "IsManualAimAtGround",
+            "IsManualAimAtGroundDirectional", "IsManualRelocation", "IsManualAimAtTower",
+            "IsManualAimAtEnemy", "IsManualRotation", "IsDirectControl" }
+        local function isManualAbility(a)
+            for _, k in ipairs(MANUAL_FLAGS) do if a[k] then return true end end
+            return false
+        end
+        Box.ability:AddToggle("Auto Ability", "ใช้สกิลทาวเวอร์อัตโนมัติเมื่อคูลดาวน์หมด (ข้ามสกิลที่ต้องเล็ง/ย้าย/บังคับเอง)", Util.autoAbility, function(on)
+            Util.autoAbility = on
+            saveCfg("autoAbility", on)
+            if on and not IN_MATCH then toast("Auto Ability works only in a match.", 3) end
+        end)
+        local RangeAbility = { towers = cfg("abilityRangeTowers", {}), selected = nil, fallback = 25, NONE = "(No Towers)" }
+        local function loadoutTowers()
+            local names, seen = {}, {}
+            local function add(n)
+                if type(n) ~= "string" or n == "" or seen[n] then return end
+                seen[n] = true
+                names[#names + 1] = n
+            end
+            local okD, ds = pcall(require, ReplicatedStorage.TDX_Shared.Client.Services.Data)
+            if okD and type(ds) == "table" then
+                local okL, lo = pcall(ds.Get, "Loadout")
+                if okL and type(lo) == "table" then for i = 1, 6 do add(lo[i]) end end
+            end
+            local okT, list = pcall(myTowers)
+            if okT and type(list) == "table" then for _, t in pairs(list) do add(t.Type) end end
+            for n in pairs(RangeAbility.towers) do add(n) end
+            if #names == 0 then names[1] = RangeAbility.NONE end
+            return names
+        end
+        local function enemyPos(e)
+            local ok, p = pcall(e.GetTorsoPosition, e)
+            if ok and typeof(p) == "Vector3" then return p end
+            ok, p = pcall(e.GetPosition, e)
+            return ok and typeof(p) == "Vector3" and p or nil
+        end
+        local function liveEnemyPositions(EC)
+            local out = {}
+            local ok, all = pcall(EC.GetEnemies)
+            if not ok or type(all) ~= "table" then return out end
+            for _, e in pairs(all) do
+                local p = type(e) == "table" and not e.Destroyed and enemyPos(e)
+                if p then out[#out + 1] = p end
+            end
+            return out
+        end
+        local function enemyInRange(t, enemies)
+            local ok, r = pcall(t.GetCurrentRange, t)
+            r = ok and tonumber(r) or RangeAbility.fallback
+            local c = towerPos(t)
+            for _, p in ipairs(enemies) do
+                if Vector2.new(p.X - c.X, p.Z - c.Z).Magnitude <= r then return true end
+            end
+            return false
+        end
+        local function useTowerAbilities(t)
+            local ah = t.AbilityHandler
+            if type(ah) ~= "table" or type(ah.Abilities) ~= "table" then return end
+            for _, a in pairs(ah.Abilities) do
+                if type(a) == "table" and not isManualAbility(a) then
+                    local ok, can = pcall(a.CanUse, a)
+                    if ok and can then inGame(a.Use, a) end
+                end
+            end
+        end
+        local function abilityTick(EC)
+            local enemies
+            for _, t in pairs(myTowers()) do
+                local gated = RangeAbility.towers[t.Type]
+                if gated and not enemies then enemies = EC and liveEnemyPositions(EC) or {} end
+                if not gated or enemyInRange(t, enemies) then useTowerAbilities(t) end
+            end
+        end
+        local function saveRangeTowers()
+            local copy = {}
+            for n, on in pairs(RangeAbility.towers) do if on then copy[n] = true end end
+            RangeAbility.towers = copy
+            saveCfg("abilityRangeTowers", table.clone(copy))
+        end
+
+        Box.ability:AddLabel("เลือกป้อมจาก Loadout แล้วเปิด In-Range Only = กดสกิลเฉพาะตอนมีมอนในวง")
+        local towerOpts = loadoutTowers()
+        RangeAbility.selected = towerOpts[1]
+        local rangeToggle
+        local towerDrop = Box.ability:AddDropdown("Ability Tower", towerOpts, RangeAbility.selected, function(v)
+            RangeAbility.selected = v
+            if rangeToggle then rangeToggle.Set(RangeAbility.towers[v] == true) end
+        end)
+        rangeToggle = Box.ability:AddToggle("In-Range Only", "ป้อมที่เลือก: กดสกิลเฉพาะตอนมีมอนอยู่ในวงระยะ", RangeAbility.towers[RangeAbility.selected] == true, function(on)
+            local name = RangeAbility.selected
+            if not name or name == RangeAbility.NONE then return end
+            if (RangeAbility.towers[name] == true) == on then return end
+            RangeAbility.towers[name] = on or nil
+            saveRangeTowers()
+        end)
+        Box.ability:AddActionRow("Refresh Loadout", "ดึงรายชื่อป้อมจาก Loadout / ป้อมบนแมพใหม่", UI.Icons.Refresh, function()
+            local opts = loadoutTowers()
+            towerDrop.Refresh(opts)
+            local cur = towerDrop.Get()
+            RangeAbility.selected = table.find(opts, cur) and cur or opts[1]
+            rangeToggle.Set(RangeAbility.towers[RangeAbility.selected] == true)
+            toast(("Loaded %d towers."):format(#opts), 2)
+        end)
+        Box.ability:AddActionRow("Show In-Range Towers", "แสดงรายชื่อป้อมที่ตั้งเป็น In-Range Only", UI.Icons.Check, function()
+            local list = {}
+            for n in pairs(RangeAbility.towers) do list[#list + 1] = n end
+            table.sort(list)
+            toast(#list > 0 and table.concat(list, ", ") or "None.", 4)
+        end)
+
+        task.spawn(function()
+            if not IN_MATCH then return end
+            local EC
+            pcall(function() EC = require(Client.GameClass:WaitForChild("EnemyClass", 10)) end)
+            while alive() do
+                if Util.autoAbility and IN_MATCH then pcall(abilityTick, EC) end
+                task.wait(0.5)
+            end
+        end)
+
+        local EVENT_MODE = "Event"
+        local MODES = { "Easy", "Intermediate", "Elite", "Expert", "Endless", "Party", EVENT_MODE }
+        local AUTO_DIFF = "Auto (First)"
+        local EVENT_FALLBACK = {
+            { "Robot Invasion", "Christmas25Part1" }, { "Assault Mode", "Christmas25Part2" },
+            { "Shattered Moon", "Halloween2025" }, { "Tower Battles", "TowerBattles" },
+            { "Christmas Part 1", "Christmas24Part1" }, { "Christmas Part 2", "Christmas24Part2" },
+            { "Halloween Part 1", "HalloweenPart1" }, { "Halloween Part 2", "HalloweenPart2" },
+            { "Halloween Part 3", "HalloweenPart3" }, { "Halloween Part 4", "HalloweenPart4" },
+        }
+        local JOIN_TYPES = { "Solo", "Group: Matchmaking", "Group: Party" }
+        local DiffVoteCast = Remotes and Remotes:FindFirstChild("DifficultyVoteCast")
+        local DiffVoteReady = Remotes and Remotes:FindFirstChild("DifficultyVoteReady")
+        Util.mode, Util.autoMode = cfg("mode", "Easy"), cfg("autoMode", false)
+        Util.modeVote = { Party = "Party2025" }
+        if Util.mode == "Zone Event" then Util.mode = EVENT_MODE end
+        if not table.find(MODES, Util.mode) then Util.mode = "Easy" end
+        Util.event = cfg("event", "")
+        Util.eventDiffs = cfg("eventDiffs", {})
+        local Lobby = { joinType = cfg("joinType", "Solo"), enabled = cfg("autoJoinMode", false), nextTry = os.clock() + 3, party = nil }
+        if Lobby.joinType == "Group" then Lobby.joinType = "Group: Matchmaking" end
+        if not table.find(JOIN_TYPES, Lobby.joinType) then Lobby.joinType = "Solo" end
+        function Lobby.inLobby()
+            return not IN_MATCH and game.PlaceId == LOBBY_PLACE
+        end
+        function Lobby.typeUtil()
+            if Lobby.ltu then return Lobby.ltu end
+            local shared = ReplicatedStorage:FindFirstChild("TDX_Shared")
+            local mod = shared and shared:FindFirstChild("LobbyTypeUtilities", true)
+            if not mod then return nil end
+            local ok, ltu = pcall(require, mod)
+            if ok and type(ltu) == "table" then Lobby.ltu = ltu end
+            return Lobby.ltu
+        end
+        function Lobby.eventEntry(ltu, key, value)
+            local name = type(value) == "string" and value or tostring(key)
+            local ok, info = pcall(ltu.GetLobbyTypeData, name)
+            if not ok or type(info) ~= "table" or not info.IsEvent then return nil end
+            if ltu.VerifyLobbyTypeEnabled and not ltu.VerifyLobbyTypeEnabled(name) then return nil end
+            local okDate, stamp = pcall(function() return info.ReleaseDate.UnixTimestamp end)
+            return { label = tostring(info.DisplayName or name), name = name, info = info, order = okDate and stamp or 0 }
+        end
+        function Lobby.loadEvents()
+            local found = {}
+            local ltu = Lobby.typeUtil()
+            if ltu and type(ltu.LOBBY_TYPES) == "table" then
+                for key, value in pairs(ltu.LOBBY_TYPES) do
+                    found[#found + 1] = Lobby.eventEntry(ltu, key, value)
+                end
+            end
+            if #found == 0 then
+                for i, pair in ipairs(EVENT_FALLBACK) do
+                    found[#found + 1] = { label = pair[1], name = pair[2], order = -i }
+                end
+            end
+            table.sort(found, function(a, b) return a.order > b.order end)
+            Lobby.events, Lobby.eventLabels, Lobby.eventType = found, {}, {}
+            for _, entry in ipairs(found) do
+                local label = Lobby.eventType[entry.label] and (entry.label .. " (" .. entry.name .. ")") or entry.label
+                Lobby.eventType[label] = entry.name
+                Lobby.eventLabels[#Lobby.eventLabels + 1] = label
+            end
+        end
+        function Lobby.lobbyType()
+            if Util.mode == EVENT_MODE then return Lobby.eventType and Lobby.eventType[Util.event] end
+            return Util.modeVote[Util.mode] or Util.mode
+        end
+        function Lobby.modeLabel()
+            return Util.mode == EVENT_MODE and ("Event: " .. tostring(Util.event)) or Util.mode
+        end
+        function Lobby.dumpEvents()
+            Lobby.loadEvents()
+            local lines = { "-- TDX events (label | lobby type | map | difficulties), " .. os.date("%Y-%m-%d %H:%M") }
+            for _, entry in ipairs(Lobby.events) do
+                local info = entry.info or {}
+                local diffs = info.DifficultyVoteScreenV2Difficulties or info.Difficulties
+                lines[#lines + 1] = ("%s | %s | %s | %s"):format(entry.label, entry.name, tostring(info.MapName),
+                    type(diffs) == "table" and table.concat(diffs, ", ") or "-")
+            end
+            if Lobby.extraDump then
+                for _, line in ipairs(Lobby.extraDump()) do lines[#lines + 1] = line end
+            end
+            local path = FOLDER .. "/TDX_EventList.txt"
+            local ok = writefile and pcall(writefile, path, table.concat(lines, "\n"))
+            toast(ok and ("Saved " .. #Lobby.events .. " events to " .. path) or "Could not write the event list file.", 4)
+        end
+        function Lobby.difficulties(lobbyType)
+            local ltu = Lobby.typeUtil()
+            if not ltu or not lobbyType then return {} end
+            local ok, info = pcall(ltu.GetLobbyTypeData, lobbyType)
+            local list = ok and type(info) == "table" and (info.DifficultyVoteScreenV2Difficulties or info.Difficulties)
+            local names = {}
+            for _, diff in ipairs(type(list) == "table" and list or {}) do names[#names + 1] = tostring(diff) end
+            return names
+        end
+        function Lobby.diffOptions()
+            local options = { AUTO_DIFF }
+            for _, diff in ipairs(Lobby.difficulties(Lobby.lobbyType())) do options[#options + 1] = diff end
+            return options
+        end
+        function Lobby.setEventDiff(choice)
+            local lobbyType = Lobby.lobbyType()
+            if not lobbyType then return end
+            local saved = table.clone(Util.eventDiffs)
+            saved[lobbyType] = choice ~= AUTO_DIFF and choice or nil
+            Util.eventDiffs = saved
+            saveCfg("eventDiffs", saved)
+        end
+        function Lobby.voteName()
+            if Util.mode ~= EVENT_MODE then return Util.modeVote[Util.mode] or Util.mode end
+            local current = workspace:GetAttribute("LobbyType") or Lobby.lobbyType()
+            local list = Lobby.difficulties(current)
+            if #list == 0 then return nil end
+            local wanted = Util.eventDiffs[current]
+            return table.find(list, wanted) and wanted or list[1]
+        end
+        function Lobby.net(name)
+            local folder = ReplicatedStorage:FindFirstChild("Network")
+            return folder and folder:FindFirstChild(name)
+        end
+        function Lobby.solo()
+            local remote = Lobby.net("ClientRequestSoloGame")
+            if not remote then return false end
+            local ok, started = pcall(remote.InvokeServer, remote, Lobby.lobbyType())
+            return ok and started == true
+        end
+        function Lobby.fire(name, ...)
+            local remote = Lobby.net(name)
+            if not remote then return false end
+            remote:FireServer(...)
+            return true
+        end
+        function Lobby.queueing()
+            local ok, st = pcall(function() return Lobby.party.Matchmaking.State end)
+            return ok and st ~= nil and st ~= "Inactive"
+        end
+        function Lobby.isLeader()
+            local ok, leader = pcall(function() return Lobby.party.Leader end)
+            return not ok or leader == nil or leader == player
+        end
+        function Lobby.group(kind)
+            if Lobby.queueing() then return true end
+            Lobby.fire("ClientOpenedPartyRequest")
+            task.wait(0.3)
+            if kind == "Party" and not Lobby.isLeader() then
+                return Lobby.fire("ClientSetPartyReadyStateRequest", true)
+            end
+            if not Lobby.fire("ClientChangePartyTypeRequest", kind) then return false end
+            task.wait(0.3)
+            Lobby.fire("ClientChangePartyMapRequest", Lobby.lobbyType())
+            task.wait(0.3)
+            return Lobby.fire("ClientStartGameRequest")
+        end
+        function Lobby.tryJoin()
+            if not Lobby.lobbyType() then
+                toast("Select an event first (Select Event).", 4)
+                Lobby.nextTry = os.clock() + 15
+                return
+            end
+            toast(("Joining %s (%s)..."):format(Lobby.modeLabel(), Lobby.joinType), 3)
+            local kind = Lobby.joinType:match("^Group: (%a+)$")
+            if kind then
+                Lobby.nextTry = os.clock() + (Lobby.group(kind) and 10 or 6)
+                return
+            end
+            if Lobby.solo() then
+                toast("Match found, teleporting...", 4)
+                Lobby.nextTry = os.clock() + 25
+                return
+            end
+            Lobby.nextTry = os.clock() + 6
+        end
+        if Lobby.inLobby() then
+            local update = Lobby.net("PartyDataUpdate")
+            if update then
+                local conn = update.OnClientEvent:Connect(function(party)
+                    if type(party) == "table" then Lobby.party = party end
+                end)
+                onClose(function() conn:Disconnect() end)
+            end
+        end
+
+        Box.join:AddDropdown("Join Type", JOIN_TYPES, Lobby.joinType, storeCfg(Lobby, "joinType"))
+        Box.join:AddDropdown("Select Mode", MODES, Util.mode, storeCfg(Util, "mode"))
+        Lobby.loadEvents()
+        if not Lobby.eventType[Util.event] then Util.event = Lobby.eventLabels[1] or "" end
+        local diffDrop
+        local function savedDiff()
+            return Util.eventDiffs[Lobby.lobbyType() or ""] or AUTO_DIFF
+        end
+        Box.event:AddLabel("Select Mode = Event, then pick the event and its difficulty")
+        Box.event:AddDropdown("Select Event", Lobby.eventLabels, Util.event, function(label)
+            Util.event = label
+            saveCfg("event", label)
+            if not diffDrop then return end
+            diffDrop.Refresh(Lobby.diffOptions())
+            diffDrop.Set(savedDiff())
+        end)
+        diffDrop = Box.event:AddDropdown("Event Difficulty", Lobby.diffOptions(), savedDiff(), Lobby.setEventDiff)
+        Box.event:AddActionRow("Dump Event List", "บันทึกรายชื่ออีเวนต์ทั้งหมดลงไฟล์ TDX_EventList.txt", UI.Icons.Save, Lobby.dumpEvents)
+        Box.join:AddToggle("Auto Join Mode", "อยู่ใน Lobby = กด Play Solo / Play Group + เลือกโหมดให้เอง · Party: หัวตี้กดเริ่ม ลูกตี้กด Ready", Lobby.enabled, function(on)
+            Lobby.enabled = on
+            saveCfg("autoJoinMode", on)
+            if on then
+                Lobby.nextTry = os.clock() + 3
+                if not Lobby.inLobby() then toast("Auto Join works only in the Lobby.", 3) end
+            end
+        end)
+        Box.join:AddToggle("Auto Vote Mode", "ในด่าน: ถ้ามีจอโหวตความยาก จะโหวตโหมดที่เลือกแล้วกด Ready ให้", Util.autoMode, storeCfg(Util, "autoMode"))
+        task.spawn(function()
+            if not Lobby.inLobby() then return end
+            while alive() do
+                if Lobby.enabled and Lobby.inLobby() and os.clock() >= Lobby.nextTry then
+                    local ok, err = pcall(Lobby.tryJoin)
+                    if not ok then
+                        warn("[Nexara] auto join: " .. tostring(err))
+                        Lobby.nextTry = os.clock() + 6
+                    end
+                end
+                task.wait(1)
+            end
+        end)
+
+        local function diffScreenOpen()
+            local itf = player.PlayerGui:FindFirstChild("Interface")
+            if not itf then return false end
+            for _, n in ipairs({ "DifficultyVoteScreen", "DifficultyVoteScreenV2" }) do
+                local s = itf:FindFirstChild(n)
+                if s and s.Visible then return true end
+            end
+            return false
+        end
+        task.spawn(function()
+            if not IN_MATCH then return end
+            local voted = false
+            while alive() do
+                if Util.autoMode and IN_MATCH and DiffVoteCast then
+                    if diffScreenOpen() then
+                        local choice = not voted and Lobby.voteName()
+                        if choice then
+                            voted = true
+                            task.wait(0.5)
+                            pcall(DiffVoteCast.FireServer, DiffVoteCast, choice)
+                            task.wait(0.5)
+                            if DiffVoteReady then pcall(DiffVoteReady.FireServer, DiffVoteReady) end
+                            toast("Voted " .. tostring(choice) .. ".", 3)
+                        end
+                    else
+                        voted = false
+                    end
+                end
+                task.wait(0.5)
+            end
+        end)
+
+        local PRESETS = { "Own Loadout", "Assault", "Support", "Heavy Weapons", "Special Forces (VIP)" }
+        local PRESET_KEYS = { Assault = "assault", Support = "support", ["Heavy Weapons"] = "heavy weapons", ["Special Forces (VIP)"] = "special forces" }
+        local Preset = { choice = cfg("towerPreset", "Assault"), enabled = cfg("autoPreset", false) }
+        if not table.find(PRESETS, Preset.choice) then Preset.choice = PRESETS[2] end
+        function Preset.shown(gui)
+            local node = gui
+            while node and node:IsA("GuiObject") do
+                if not node.Visible then return false end
+                node = node.Parent
+            end
+            return not (node and node:IsA("LayerCollector")) or node.Enabled
+        end
+        function Preset.labelOf(btn)
+            if btn:IsA("TextButton") and btn.Text ~= "" then return btn.Text end
+            for _, d in ipairs(Scan.query(btn, "TextLabel")) do
+                if d:IsA("TextLabel") and d.Text ~= "" then return d.Text end
+            end
+            return ""
+        end
+        function Preset.findTitle(root)
+            local ok, hits = pcall(function() return root:QueryDescendants('TextLabel[Text = "SELECT A TOWER PRESET"]') end)
+            if ok and hits and hits[1] then return hits[1] end
+            for _, d in ipairs(Scan.query(root, "TextLabel")) do
+                if d:IsA("TextLabel") and d.Text:lower():find("tower preset", 1, true) then return d end
+            end
+            return nil
+        end
+        function Preset.screenOf(title)
+            local node = title
+            while node.Parent and node.Parent:IsA("GuiObject") do node = node.Parent end
+            return node
+        end
+        function Preset.buttonByText(root, word)
+            for _, d in ipairs(Scan.query(root, "GuiButton")) do
+                if d:IsA("GuiButton") and Preset.labelOf(d):lower():find(word, 1, true) then return d end
+            end
+            return nil
+        end
+        function Preset.selectButtonNear(label)
+            local node = label.Parent
+            for _ = 1, 4 do
+                if not node then return nil end
+                for _, d in ipairs(Scan.query(node, "GuiButton")) do
+                    local text = d:IsA("GuiButton") and Preset.labelOf(d):lower()
+                    if text == "select" or text == "selected" then return d end
+                end
+                node = node.Parent
+            end
+            return nil
+        end
+        function Preset.cardButton(root, key)
+            for _, d in ipairs(Scan.query(root, "TextLabel")) do
+                local btn = d:IsA("TextLabel") and d.Text:lower():find(key, 1, true) and Preset.selectButtonNear(d)
+                if btn then return btn end
+            end
+            return nil
+        end
+        function Preset.fire(signal)
+            if getconnections then
+                local ok, conns = pcall(getconnections, signal)
+                local fired = false
+                for _, conn in ipairs(ok and conns or {}) do
+                    if pcall(conn.Fire, conn) then fired = true end
+                end
+                if fired then return true end
+            end
+            return firesignal ~= nil and pcall(firesignal, signal)
+        end
+        function Preset.click(btn)
+            return Preset.fire(btn.Activated) or Preset.fire(btn.MouseButton1Click) or Preset.fire(btn.MouseButton1Down)
+        end
+        function Preset.press(root)
+            local own = Preset.choice == PRESETS[1]
+            local btn = own and Preset.buttonByText(root, "skip") or (not own and Preset.cardButton(root, PRESET_KEYS[Preset.choice]))
+            if not btn then return false end
+            if not own and Preset.labelOf(btn):lower() == "selected" then return true end
+            if not Preset.click(btn) then return false end
+            toast("Tower preset: " .. Preset.choice, 3)
+            return true
+        end
+        function Preset.tick(started)
+            if not Preset.title or not Preset.title.Parent then
+                if getWave() > 1 or os.clock() - started > 600 or os.clock() < (Preset.nextScan or 0) then return end
+                Preset.nextScan = os.clock() + 3
+                Preset.title = Preset.findTitle(player.PlayerGui)
+                if not Preset.title then return end
+            end
+            if not Preset.shown(Preset.title) then Preset.handled = nil; return end
+            if Preset.handled then return end
+            Preset.handled = Preset.press(Preset.screenOf(Preset.title))
+        end
+        function Preset.remoteNames()
+            local names = {}
+            for _, folderName in ipairs({ "Remotes", "Network" }) do
+                local folder = ReplicatedStorage:FindFirstChild(folderName)
+                for _, r in ipairs(folder and folder:GetChildren() or {}) do
+                    local low = r.Name:lower()
+                    if low:find("preset", 1, true) or low:find("loadout", 1, true) then names[#names + 1] = folderName .. "." .. r.Name .. " (" .. r.ClassName .. ")" end
+                end
+            end
+            return names
+        end
+        function Lobby.extraDump()
+            local lines = { "", "-- remotes named *Preset* / *Loadout*" }
+            for _, name in ipairs(Preset.remoteNames()) do lines[#lines + 1] = name end
+            return lines
+        end
+        Box.preset:AddLabel("Own Loadout = SKIP & USE OWN LOADOUT (the game lowers rewards)")
+        Box.preset:AddDropdown("Tower Preset", PRESETS, Preset.choice, function(choice)
+            Preset.choice = choice
+            Preset.handled = nil
+            saveCfg("towerPreset", choice)
+        end)
+        Box.preset:AddToggle("Auto Select Preset", "ในด่าน: เจอจอ SELECT A TOWER PRESET จะกดเลือก loadout ที่ตั้งไว้ให้", Preset.enabled, function(on)
+            Preset.enabled = on
+            Preset.handled = nil
+            saveCfg("autoPreset", on)
+        end)
+        task.spawn(function()
+            if not IN_MATCH then return end
+            local started = os.clock()
+            while alive() do
+                if Preset.enabled and IN_MATCH then
+                    local ok, err = pcall(Preset.tick, started)
+                    if not ok then warn("[Nexara] tower preset: " .. tostring(err)) end
+                end
+                task.wait(1)
+            end
+        end)
+
+        local SoloSpeed = Remotes and Remotes:FindFirstChild("SoloToggleSpeedControl")
+        local StartSpeedVote = Remotes and Remotes:FindFirstChild("StartSpeedControlVoteRequest")
+        local SpeedVoteCast = Remotes and Remotes:FindFirstChild("SpeedupVoteCast")
+        Box.match:AddToggle("Auto Speed Up", "เร่งความเร็วเกมอัตโนมัติ (เล่นคนเดียว = เปิดเอง · หลายคน = กดโหวตเร่งให้)", Util.autoSpeed, function(on)
+            Util.autoSpeed = on
+            saveCfg("autoSpeed", on)
+            if on and not IN_MATCH then toast("Auto Speed Up works only in a match.", 3) end
+        end)
+        Box.match:AddToggle("Auto Skip Wave", "โหวต Skip Wave อัตโนมัติ", State.autoSkip, storeCfg(State, "autoSkip"))
+        local function speedUi()
+            local itf = player.PlayerGui:FindFirstChild("Interface")
+            local scr = itf and itf:FindFirstChild("SpeedChangeScreen")
+            local owned = scr and scr:FindFirstChild("Owned")
+            local vote = itf and itf:FindFirstChild("TopAreaQueueFrame")
+            vote = vote and vote:FindFirstChild("SpeedupVoteScreen")
+            return owned, owned and owned:FindFirstChild("Active"), vote
+        end
+        task.spawn(function()
+            if not IN_MATCH then return end
+            local lastTry, voted = 0, false
+            while alive() do
+                if Util.autoSpeed and IN_MATCH and not workspace:GetAttribute("SpeedBoostLocked")
+                    and not workspace:GetAttribute("SpeedControlDisabled") then
+                    pcall(function()
+                        local owned, active, vote = speedUi()
+                        local inner = vote and vote:FindFirstChild("InnerFrame")
+                        if vote and vote.Visible and inner then
+                            local slow, ret = inner:FindFirstChild("SlowImage"), inner:FindFirstChild("ReturnImage")
+                            if not voted and not (slow and slow.Visible) and not (ret and ret.Visible) and SpeedVoteCast then
+                                voted = true
+                                SpeedVoteCast:FireServer(true)
+                            end
+                        else
+                            voted = false
+                        end
+                        if active and not active.Visible and os.clock() - lastTry > 5 then
+                            lastTry = os.clock()
+                            if #Players:GetPlayers() <= 1 then
+                                if SoloSpeed then SoloSpeed:FireServer(true, true) end
+                            elseif owned and owned.Visible and StartSpeedVote then
+                                StartSpeedVote:FireServer(true)
+                            end
+                        end
+                    end)
+                end
+                task.wait(0.5)
+            end
+        end)
+
+        Util.hookUrl, Util.hookOn, Util.hookBusy = cfg("hookUrl", ""), cfg("hookOn", false), false
+        local DataService
+        pcall(function() DataService = require(ReplicatedStorage.TDX_Shared.Client.Services.Data) end)
+        local function httpRequest()
+            return (syn and syn.request) or (http and http.request) or http_request or request
+        end
+        local function fmtNum(n)
+            n = math.floor(tonumber(n) or 0)
+            local s = tostring(math.abs(n)):reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+            return (n < 0 and "-" or "") .. s
+        end
+        local function dataGet(k)
+            if not DataService then return nil end
+            local ok, v = pcall(DataService.Get, k)
+            return ok and tonumber(v) or nil
+        end
+        local function gameOverInfo()
+            local main = player.PlayerGui.Interface.GameOverScreen.Main
+            local function txt(path)
+                local o = main
+                for part in path:gmatch("[^%.]+") do o = o and o:FindFirstChild(part) end
+                return o and o:IsA("TextLabel") and o.Text or ""
+            end
+            local function earned(name)
+                local f = main.RewardsFrame.InnerFrame:FindFirstChild(name)
+                if not (f and f.Visible) then return 0 end
+                return tonumber((txt("RewardsFrame.InnerFrame." .. name .. ".TextLabel"):gsub("[^%d]", ""))) or 0
+            end
+            local vt = main:FindFirstChild("VictoryText")
+            local vr = main:FindFirstChild("VictoryRenders")
+            return {
+                win = (vt and vt.Visible) or (vr and vr.Visible) or false,
+                map = txt("InfoFrame.Map"), mode = txt("InfoFrame.Mode"), time = txt("InfoFrame.Time"),
+                wave = getWave(), gold = earned("Gold"), crystals = earned("Crystals"),
+            }
+        end
+        local function sendWebhook(embed)
+            local url = (Util.hookUrl or ""):gsub("^%s+", ""):gsub("%s+$", "")
+            if not url:match("^https://[%w%.]*discord%.com/api/webhooks/") and not url:match("^https://[%w%.]*discordapp%.com/api/webhooks/") then
+                toast("Webhook URL ไม่ถูกต้อง (ต้องเป็น https://discord.com/api/webhooks/...)", 4)
+                return false
+            end
+            local req = httpRequest()
+            if not req then toast("Executor นี้ส่ง HTTP request ไม่ได้", 4); return false end
+            local ok, res = pcall(req, {
+                Url = url, Method = "POST",
+                Headers = { ["Content-Type"] = "application/json" },
+                Body = HttpService:JSONEncode({ username = "Nexara", embeds = { embed } }),
+            })
+            local code = ok and type(res) == "table" and tonumber(res.StatusCode) or 0
+            if code >= 200 and code < 300 then return true end
+            toast("Webhook failed (" .. tostring(ok and code or res) .. ")", 4)
+            return false
+        end
+        local function statFields(info)
+            local level = player:GetAttribute("PlayerLevel")
+            local gold, crystals = dataGet("Gold"), dataGet("Crystals")
+            local f = {
+                { name = "Level", value = tostring(level or "?"), inline = true },
+                { name = "Gold", value = (info and ("+" .. fmtNum(info.gold) .. " · ") or "") .. "รวม " .. (gold and fmtNum(gold) or "?"), inline = true },
+                { name = "Crystals", value = (info and ("+" .. fmtNum(info.crystals) .. " · ") or "") .. "รวม " .. (crystals and fmtNum(crystals) or "?"), inline = true },
+            }
+            return f
+        end
+        local function sendResult()
+            local ok, info = pcall(gameOverInfo)
+            if not ok then return false end
+            local fields = {
+                { name = "Result", value = info.win and "✅ ชนะ (Victory)" or "❌ แพ้ (Defeat)", inline = true },
+                { name = "Map", value = info.map ~= "" and info.map or "?", inline = true },
+                { name = "Mode", value = info.mode ~= "" and info.mode or "?", inline = true },
+                { name = "Wave", value = tostring(info.wave), inline = true },
+                { name = "Time", value = info.time ~= "" and info.time or "?", inline = true },
+            }
+            for _, x in ipairs(statFields(info)) do fields[#fields + 1] = x end
+            return sendWebhook({
+                title = "Tower Defense X · " .. (info.win and "Victory" or "Defeat"),
+                color = info.win and 0x2ECC71 or 0xE74C3C,
+                fields = fields,
+                footer = { text = "Nexara · " .. Streamer.who() },
+                timestamp = DateTime.now():ToIsoDate(),
+            })
+        end
+        Box.hook:AddInput("Webhook URL", "ลิงก์ Discord webhook (https://discord.com/api/webhooks/...)", Util.hookUrl, function(v)
+            Util.hookUrl = tostring(v or "")
+            saveCfg("hookUrl", Util.hookUrl)
+        end)
+        Box.hook:AddToggle("Send Match Result", "จบด่านแล้วส่งผลเข้า Discord: ชนะ/แพ้ · Level · Gold · Crystals", Util.hookOn, storeCfg(Util, "hookOn"))
+        Box.hook:AddActionRow("Test Webhook", "ส่งข้อความทดสอบ (Level / Gold / Crystals ตอนนี้)", UI.Icons.Bell, function()
+            task.spawn(function()
+                local ok = sendWebhook({
+                    title = "Nexara · Webhook test", color = 0x3498DB, fields = statFields(nil),
+                    footer = { text = "Nexara · " .. Streamer.who() }, timestamp = DateTime.now():ToIsoDate(),
+                })
+                if ok then toast("Webhook sent.", 3) end
+            end)
+        end)
+
+        local ToLobby = Remotes and Remotes:FindFirstChild("RequestTeleportToLobby")
+        Util.autoLobby, Util.lobbyDelay = cfg("autoLobby", false), cfg("lobbyDelay", 3)
+        Box.match:AddToggle("Auto Return to Lobby", "จบด่าน (ชนะ/แพ้) แล้วกลับ Lobby ให้อัตโนมัติ", Util.autoLobby, storeCfg(Util, "autoLobby"))
+        Box.match:AddSlider("Return Delay", 0, 15, Util.lobbyDelay, "SEC", storeCfg(Util, "lobbyDelay"))
+        task.spawn(function()
+            if not IN_MATCH then return end
+            local shownAt, lastFire = nil, 0
+            while alive() do
+                if Gui.visible(Gui.GAMEOVER) then
+                    if not shownAt and Util.hookOn and IN_MATCH and Util.hookUrl ~= "" then
+                        Util.hookBusy = true
+                        task.spawn(function()
+                            task.wait(4)
+                            pcall(sendResult)
+                            Util.hookBusy = false
+                        end)
+                        task.delay(15, function() Util.hookBusy = false end)
+                    end
+                    if not shownAt and IN_MATCH then
+                        task.delay(2, function()
+                            local okInfo, info = pcall(gameOverInfo)
+                            if not okInfo then return end
+                            local key = info.win and "statWins" or "statLosses"
+                            saveCfg(key, cfg(key, 0) + 1)
+                        end)
+                    end
+                    shownAt = shownAt or os.clock()
+                    if Rec.active then
+                        stopRecording(true)
+                        if Handles.recordToggle then pcall(Handles.recordToggle.Set, false) end
+                    end
+                    if Play.active then
+                        stopPlayback()
+                        if Handles.playToggle then pcall(Handles.playToggle.Set, false) end
+                    end
+                    if Util.autoLobby and IN_MATCH and ToLobby and not Util.hookBusy and os.clock() - shownAt >= Util.lobbyDelay
+                        and os.clock() - lastFire > 5 then
+                        lastFire = os.clock()
+                        toast("Game over, returning to Lobby...", 3)
+                        pcall(ToLobby.FireServer, ToLobby)
+                    end
+                else
+                    shownAt = nil
+                end
+                task.wait(0.5)
+            end
+        end)
+
+        Util.soloOnly = cfg("soloOnly", true)
+        Box.match:AddToggle("Leave If Not Solo", "มีคนในด่านมากกว่า 1 คน (นับเราด้วย) = กลับ Lobby ทันที", Util.soloOnly, storeCfg(Util, "soloOnly"))
+        local function leaveCrowded()
+            if Rec.active then
+                stopRecording(false)
+                if Handles.recordToggle then pcall(Handles.recordToggle.Set, false) end
+            end
+            if Play.active then
+                stopPlayback()
+                if Handles.playToggle then pcall(Handles.playToggle.Set, false) end
+            end
+            toast(("%d players in this match, returning to Lobby..."):format(#Players:GetPlayers()), 3)
+            if ToLobby then
+                pcall(ToLobby.FireServer, ToLobby)
+                return
+            end
+            local TeleportService = game:GetService("TeleportService")
+            pcall(TeleportService.Teleport, TeleportService, LOBBY_PLACE, player)
+        end
+        task.spawn(function()
+            if not IN_MATCH then return end
+            local lastFire = 0
+            while alive() do
+                if Util.soloOnly and IN_MATCH and #Players:GetPlayers() >= 2 and os.clock() - lastFire > 5 then
+                    lastFire = os.clock()
+                    leaveCrowded()
+                end
+                task.wait(0.5)
+            end
+        end)
+
+        local rejoinPendingAt, rejoining = 0, false
+        Box.match:AddActionRow("Rejoin", "เข้าเซิร์ฟเวอร์เดิมใหม่ (กด 2 ครั้งเพื่อยืนยัน) · ในด่านถ้าเข้าเดิมไม่ได้จะกลับ Lobby", UI.Icons.Refresh, function()
+            if rejoining then return end
+            if os.clock() - rejoinPendingAt > 4 then
+                rejoinPendingAt = os.clock()
+                toast(IN_MATCH and "Click again within 4s to rejoin (progress in this match will be lost)."
+                    or "Click again within 4s to rejoin.", 4)
+                return
+            end
+            rejoining = true
+            stopRecording(false)
+            stopPlayback()
+            local TeleportService = game:GetService("TeleportService")
+            local toLobby = Remotes and Remotes:FindFirstChild("RequestTeleportToLobby")
+            local failConn
+            failConn = TeleportService.TeleportInitFailed:Connect(function(plr)
+                if plr ~= player then return end
+                failConn:Disconnect()
+                if IN_MATCH and toLobby then
+                    toast("Can't rejoin this match server, returning to Lobby.", 3)
+                    pcall(toLobby.FireServer, toLobby)
+                else
+                    toast("Rejoin failed, try again.", 3)
+                    rejoining = false
+                end
+            end)
+            toast("Rejoining...", 3)
+            if #Players:GetPlayers() <= 1 and not IN_MATCH then
+                pcall(TeleportService.Teleport, TeleportService, game.PlaceId, player)
+            else
+                local ok = pcall(TeleportService.TeleportToPlaceInstance, TeleportService, game.PlaceId, game.JobId, player)
+                if not ok and IN_MATCH and toLobby then pcall(toLobby.FireServer, toLobby) end
+            end
+        end)
+
+        Util.autoShard = cfg("autoShard", true)
+        Util.shardSpeed = cfg("shardSpeed", 50)
+        Box.farm:AddToggle("Auto Collect Shards", "วิ่งไปเก็บ Calamity Shard ทันทีที่ดรอปในแมพ (วิ่งเอง ไม่วาป)", Util.autoShard, function(on)
+            Util.autoShard = on
+            saveCfg("autoShard", on)
+            if on and not IN_MATCH then toast("Auto Collect Shards works only in a match.", 3) end
+        end)
+        Box.farm:AddSlider("Shard Run Speed", 16, 100, Util.shardSpeed, "WS", function(v)
+            Util.shardSpeed = math.floor(v + 0.5)
+            saveCfg("shardSpeed", Util.shardSpeed)
+        end)
+        local function pendingShards()
+            local out = {}
+            local g = workspace:FindFirstChild("Game")
+            local ri = g and g:FindFirstChild("RaycastIgnore")
+            if not ri then return out end
+            for _, s in ipairs(ri:GetChildren()) do
+                if s:IsA("Model") and s.Name:match("^CalamityShard%d*$") then
+                    local p = s.PrimaryPart or s:FindFirstChildWhichIsA("BasePart")
+                    if p and p.Transparency < 1 then out[#out + 1] = p end
+                end
+            end
+            return out
+        end
+        local PathfindingService = game:GetService("PathfindingService")
+        Util.shardSkip = setmetatable({}, { __mode = "k" })
+        local FLAT = Vector3.new(1, 0, 1)
+        local function walkToShard(hum, hrp, part, limit)
+            local deadline = os.clock() + limit
+            local function done()
+                return not part.Parent or part.Transparency >= 1 or (hrp.Position - part.Position).Magnitude < 5
+                    or not (alive() and Util.autoShard) or os.clock() > deadline
+            end
+            local points
+            pcall(function()
+                local path = PathfindingService:CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = true })
+                path:ComputeAsync(hrp.Position, part.Position)
+                if path.Status == Enum.PathStatus.Success then points = path:GetWaypoints() end
+            end)
+            points = points or {}
+            table.insert(points, { Position = part.Position, Action = Enum.PathWaypointAction.Walk })
+            for _, wp in ipairs(points) do
+                if done() then break end
+                if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+                hum.WalkSpeed = math.max(hum.WalkSpeed, Util.shardSpeed)
+                hum:MoveTo(wp.Position)
+                local stepEnd = os.clock() + 3
+                while not done() and os.clock() < stepEnd and ((hrp.Position - wp.Position) * FLAT).Magnitude > 2.5 do
+                    task.wait(0.1)
+                end
+            end
+        end
+        task.spawn(function()
+            if not IN_MATCH then return end
+            while alive() do
+                if Util.autoShard and IN_MATCH and not player:GetAttribute("Spectator") and not controlledHash() then
+                    pcall(function()
+                        local char = player.Character
+                        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                        local hum = char and char:FindFirstChildOfClass("Humanoid")
+                        if not (hrp and hum and hum.Health > 0) then return end
+                        local walked = false
+                        local normalSpeed = hum.WalkSpeed
+                        while alive() and Util.autoShard and not controlledHash() do
+                            local best, bestD
+                            for _, p in ipairs(pendingShards()) do
+                                local d = (p.Position - hrp.Position).Magnitude
+                                local skip = Util.shardSkip[p] and os.clock() - Util.shardSkip[p] < 30
+                                if not skip and (not bestD or d < bestD) then best, bestD = p, d end
+                            end
+                            if not best then break end
+                            walked = true
+                            walkToShard(hum, hrp, best, 20)
+                            task.wait(0.4)
+                            if best.Parent and best.Transparency < 1 then Util.shardSkip[best] = os.clock() end
+                        end
+                        if walked and hum.Parent then
+                            hum.WalkSpeed = normalSpeed
+                            hum:MoveTo(hrp.Position)
+                        end
+                    end)
+                end
+                task.wait(0.25)
+            end
+        end)
+
+        Util.antiAfk = cfg("antiAfk", true)
+        Box.farm:AddToggle("Anti AFK", "กันโดนเตะออกเพราะไม่ได้ขยับ (AFK 20 นาที)", Util.antiAfk, storeCfg(Util, "antiAfk"))
+        do
+            local VirtualUser = game:GetService("VirtualUser")
+            local idleConn
+            idleConn = player.Idled:Connect(function()
+                if not alive() then
+                    if idleConn then idleConn:Disconnect(); idleConn = nil end
+                    return
+                end
+                if not Util.antiAfk then return end
+                pcall(function()
+                    VirtualUser:CaptureController()
+                    VirtualUser:ClickButton2(Vector2.new())
+                end)
+            end)
+        end
+
+        Box.graphics:AddToggle("Delete Enemy Animations", "ลบอนิเมชั่นศัตรูใน workspace.Game.Enemies แบบ loop", Util.delAnim, storeCfg(Util, "delAnim"))
+        local EnemyClass, PathEntityClass
+        if IN_MATCH then
+            pcall(function() EnemyClass = require(Client.GameClass:WaitForChild("EnemyClass", 10)) end)
+            pcall(function() PathEntityClass = require(Client.GameClass:WaitForChild("PathEntityClass", 10)) end)
+        end
+        local untrackedSince = setmetatable({}, { __mode = "k" })
+        local function clearUntracked(folder, getAll)
+            if type(getAll) ~= "function" then return end
+            local ok, all = pcall(getAll)
+            if not ok or type(all) ~= "table" then return end
+            local live = {}
+            for _, en in pairs(all) do
+                local m = type(en) == "table" and not en.Destroyed and en.Character and en.Character.CharacterModel
+                if typeof(m) == "Instance" then
+                    while m.Parent and m.Parent ~= folder and m.Parent ~= workspace do m = m.Parent end
+                    live[m] = true
+                end
+            end
+            local now = os.clock()
+            for _, c in ipairs(folder:GetChildren()) do
+                if live[c] then
+                    untrackedSince[c] = nil
+                elseif not untrackedSince[c] then
+                    untrackedSince[c] = now
+                elseif now - untrackedSince[c] >= 0.5 then
+                    untrackedSince[c] = nil
+                    pcall(c.Destroy, c)
+                end
+            end
+        end
+        Util.animClasses = { Animator = true, Animation = true, AnimationController = true, Folder = true }
+        local function stripAnim(d)
+            if not d.Parent then return end
+            if d:IsA("Animator") then
+                pcall(function()
+                    for _, tr in ipairs(d:GetPlayingAnimationTracks()) do tr:Stop(0); tr:Destroy() end
+                end)
+            end
+            if d:IsA("Animation") or d:IsA("Animator") or d:IsA("AnimationController")
+                or (d:IsA("Folder") and d.Name == "Animations") then
+                pcall(d.Destroy, d)
+            end
+        end
+        task.spawn(function()
+            if not IN_MATCH then return end
+            local animConn, animFolder
+            local function unhook()
+                if animConn then animConn:Disconnect() end
+                animConn, animFolder = nil, nil
+            end
+            while alive() do
+                local g = workspace:FindFirstChild("Game")
+                local e = g and g:FindFirstChild("Enemies")
+                if Util.delAnim and e then
+                    if animFolder ~= e then
+                        unhook()
+                        animFolder = e
+                        for _, d in ipairs(Scan.query(e, "Animator, Animation, AnimationController, Folder")) do stripAnim(d) end
+                        animConn = e.DescendantAdded:Connect(function(d)
+                            if Util.animClasses[d.ClassName] and Util.delAnim and alive() then task.defer(stripAnim, d) end
+                        end)
+                    end
+                    pcall(clearUntracked, e, EnemyClass and EnemyClass.GetEnemies)
+                elseif animConn then
+                    unhook()
+                end
+                task.wait(0.25)
+            end
+            unhook()
+        end)
+
+        Util.clearBodies = cfg("clearBodies", false)
+        Box.graphics:AddToggle("Clear Dead Bodies", "ลบศพมอนและศพลูกน้องทาวเวอร์ (PathEntities) ที่นอนค้างบนแมพ", Util.clearBodies, storeCfg(Util, "clearBodies"))
+        task.spawn(function()
+            if not IN_MATCH then return end
+            while alive() do
+                if Util.clearBodies and IN_MATCH then
+                    local g = workspace:FindFirstChild("Game")
+                    local e = g and g:FindFirstChild("Enemies")
+                    local pe = g and g:FindFirstChild("PathEntities")
+                    if e and not Util.delAnim then pcall(clearUntracked, e, EnemyClass and EnemyClass.GetEnemies) end
+                    if pe then pcall(clearUntracked, pe, PathEntityClass and PathEntityClass.GetPathEntities) end
+                end
+                task.wait(0.25)
+            end
+        end)
+
+        local VFX_CLASSES = { ParticleEmitter = true, Beam = true, Trail = true, Smoke = true,
+            Fire = true, Sparkles = true, Explosion = true }
+        local function keepVfx(d)
+            local p = d.Parent
+            if p and p.Name == "Ring" then return true end
+            while p and p ~= workspace do
+                if p.Name == "RangeCircleParts" then return true end
+                p = p.Parent
+            end
+            return false
+        end
+        Util.vfxOrig = setmetatable({}, { __mode = "k" })
+        Util.vfxHidden = NumberSequence.new(1)
+        local function hideVfxNow(d)
+            local cls = d.ClassName
+            if cls == "ParticleEmitter" or cls == "Beam" or cls == "Trail" then
+                Util.vfxOrig[d] = { d.Transparency, d.Enabled }
+                d.Transparency = Util.vfxHidden
+                d.Enabled = false
+            elseif cls == "Explosion" then
+                Util.vfxOrig[d] = { d.Visible }
+                d.Visible = false
+            else
+                Util.vfxOrig[d] = { d.Enabled }
+                d.Enabled = false
+            end
+        end
+        local function killVfx(d)
+            if not Util.delVfx or Util.vfxOrig[d] or not VFX_CLASSES[d.ClassName] or not d.Parent or keepVfx(d) then return end
+            pcall(hideVfxNow, d)
+        end
+        local function restoreVfxNow(d, orig)
+            local cls = d.ClassName
+            if cls == "ParticleEmitter" or cls == "Beam" or cls == "Trail" then
+                d.Transparency, d.Enabled = orig[1], orig[2]
+            elseif cls == "Explosion" then
+                d.Visible = orig[1]
+            else
+                d.Enabled = orig[1]
+            end
+        end
+        local function restoreVfx()
+            for d, orig in pairs(Util.vfxOrig) do pcall(restoreVfxNow, d, orig) end
+            Util.vfxOrig = setmetatable({}, { __mode = "k" })
+        end
+        Util.vfxGen = 0
+        local function setDelVfx(on)
+            Util.delVfx = on
+            Util.vfxGen += 1
+            if Util.vfxConn then Util.vfxConn:Disconnect(); Util.vfxConn = nil end
+            if not on then
+                restoreVfx()
+                return
+            end
+            local gen = Util.vfxGen
+            task.spawn(Scan.sliced, Scan.query(workspace, "ParticleEmitter, Beam, Trail, Smoke, Fire, Sparkles, Explosion"), killVfx, function()
+                return alive() and Util.vfxGen == gen
+            end)
+            Util.vfxConn = workspace.DescendantAdded:Connect(function(d)
+                if not alive() then
+                    if Util.vfxConn then Util.vfxConn:Disconnect(); Util.vfxConn = nil end
+                    return
+                end
+                if VFX_CLASSES[d.ClassName] then task.defer(killVfx, d) end
+            end)
+        end
+        local savedDelVfx = cfg("delVfx", false)
+        Box.graphics:AddToggle("Delete VFX", "ลบ VFX ทั้งแมพ (particle, beam, trail, smoke ฯลฯ) · วงระยะสีฟ้าก่อนวางยังเห็นปกติ", savedDelVfx, function(on)
+            if on ~= Util.delVfx or (on and not Util.vfxConn) then setDelVfx(on) end
+            saveCfg("delVfx", on)
+        end)
+        if savedDelVfx and not Util.delVfx then setDelVfx(true) end
+        onClose(function()
+            if Util.delVfx then setDelVfx(false) end
+        end)
+
+        local Lighting = game:GetService("Lighting")
+        local potato = { orig = setmetatable({}, { __mode = "k" }), light = {}, fx = {}, gen = 0 }
+        local function potatoPart(d)
+            if not d.Parent or potato.orig[d] then return end
+            if d:IsA("BasePart") then
+                potato.orig[d] = { d.Material, d.Reflectance, d.CastShadow }
+                d.Material = Enum.Material.SmoothPlastic
+                d.Reflectance = 0
+                d.CastShadow = false
+            elseif d:IsA("Decal") then
+                potato.orig[d] = { d.Transparency }
+                d.Transparency = 1
+            end
+        end
+        local function setPotato(on)
+            Util.potato = on
+            potato.gen += 1
+            if potato.conn then potato.conn:Disconnect(); potato.conn = nil end
+            local ter = workspace:FindFirstChildOfClass("Terrain")
+            if on then
+                potato.light = { Lighting.GlobalShadows, Lighting.FogEnd, Lighting.Brightness }
+                pcall(function() potato.quality = settings().Rendering.QualityLevel end)
+                pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
+                Lighting.GlobalShadows = false
+                Lighting.FogEnd = 9e9
+                for _, fx in ipairs(Lighting:GetChildren()) do
+                    if fx:IsA("PostEffect") and fx.Enabled then
+                        potato.fx[#potato.fx + 1] = fx; fx.Enabled = false
+                    elseif fx:IsA("Atmosphere") or fx:IsA("Clouds") then
+                        potato.fx[#potato.fx + 1] = { fx, fx.Parent }; fx.Parent = nil
+                    end
+                end
+                if ter then
+                    potato.terrain = { ter.WaterWaveSize, ter.WaterWaveSpeed, ter.WaterReflectance, ter.WaterTransparency, ter.Decoration }
+                    ter.WaterWaveSize, ter.WaterWaveSpeed, ter.WaterReflectance, ter.WaterTransparency = 0, 0, 0, 0
+                    pcall(function() ter.Decoration = false end)
+                end
+                local gen = potato.gen
+                task.spawn(Scan.sliced, Scan.query(workspace, "BasePart, Decal"), function(d) pcall(potatoPart, d) end, function()
+                    return alive() and potato.gen == gen
+                end)
+                potato.conn = workspace.DescendantAdded:Connect(function(d)
+                    if not alive() then
+                        if potato.conn then potato.conn:Disconnect(); potato.conn = nil end
+                        return
+                    end
+                    if d:IsA("BasePart") or d:IsA("Decal") then task.defer(pcall, potatoPart, d) end
+                end)
+                return
+            end
+            for d, o in pairs(potato.orig) do
+                pcall(function()
+                    if d:IsA("BasePart") then d.Material, d.Reflectance, d.CastShadow = o[1], o[2], o[3]
+                    else d.Transparency = o[1] end
+                end)
+            end
+            potato.orig = setmetatable({}, { __mode = "k" })
+            if potato.light[1] ~= nil then
+                Lighting.GlobalShadows, Lighting.FogEnd, Lighting.Brightness = potato.light[1], potato.light[2], potato.light[3]
+            end
+            if potato.quality then pcall(function() settings().Rendering.QualityLevel = potato.quality end) end
+            for _, fx in ipairs(potato.fx) do
+                pcall(function()
+                    if typeof(fx) == "Instance" then fx.Enabled = true else fx[1].Parent = fx[2] end
+                end)
+            end
+            potato.fx = {}
+            if ter and potato.terrain then
+                local t = potato.terrain
+                ter.WaterWaveSize, ter.WaterWaveSpeed, ter.WaterReflectance, ter.WaterTransparency = t[1], t[2], t[3], t[4]
+                pcall(function() ter.Decoration = t[5] end)
+                potato.terrain = nil
+            end
+        end
+        local savedPotato = cfg("potato", false)
+        Box.graphics:AddToggle("Potato Graphics", "ภาพมันฝรั่ง ลดกราฟิกต่ำสุด (พื้นผิวเรียบ ไม่มีเงา/เอฟเฟกต์แสง/หมอก/ลายพื้น) ปิดแล้วคืนค่าเดิม", savedPotato, function(on)
+            if on ~= (Util.potato or false) then setPotato(on) end
+            saveCfg("potato", on)
+        end)
+        if savedPotato and not Util.potato then setPotato(true) end
+        onClose(function()
+            if Util.potato then setPotato(false) end
+        end)
+
+        local RunService = game:GetService("RunService")
+        Util.blackScreen, Util.fpsCap = false, cfg("fpsCap", 15)
+        local blackGui
+        local function uiParent()
+            local ok, h = pcall(function() return gethui and gethui() end)
+            return (ok and typeof(h) == "Instance") and h or CoreGui
+        end
+        local function applyFps()
+            if not setfpscap then return end
+            pcall(setfpscap, Util.blackScreen and Util.fpsCap or 0)
+        end
+        local function setBlackScreen(on)
+            Util.blackScreen = on
+            pcall(RunService.Set3dRenderingEnabled, RunService, not on)
+            applyFps()
+            if blackGui then pcall(blackGui.Destroy, blackGui); blackGui = nil end
+            if not on then return end
+            local g = Instance.new("ScreenGui")
+            g.Name = "Nexara_BlackScreen"
+            g.IgnoreGuiInset = true
+            g.ResetOnSpawn = false
+            g.DisplayOrder = 999998
+            local f = Instance.new("Frame")
+            f.Size = UDim2.fromScale(1, 1)
+            f.BackgroundColor3 = Color3.new(0, 0, 0)
+            f.BorderSizePixel = 0
+            f.Parent = g
+            local t = Instance.new("TextLabel")
+            t.Name = "Status"
+            t.BackgroundTransparency = 1
+            t.Size = UDim2.new(1, 0, 0, 40)
+            t.Position = UDim2.new(0, 0, 0.5, -20)
+            t.Font = Enum.Font.GothamBold
+            t.TextSize = 18
+            t.TextColor3 = Color3.fromRGB(160, 160, 160)
+            t.Text = "Black Screen"
+            t.Parent = f
+            g.Parent = uiParent()
+            blackGui = g
+            local host = uiParent():FindFirstChild("StarHubUI_Host") or CoreGui:FindFirstChild("StarHubUI_Host")
+            if host and host:IsA("ScreenGui") then host.DisplayOrder = 999999 end
+        end
+        Box.screen:AddToggle("Black Screen", "จอดำ ปิดการเรนเดอร์ 3D + จำกัด FPS ลด GPU/CPU (UI ฮับยังใช้ได้ · RightCtrl ซ่อน/แสดง)", false, function(on)
+            setBlackScreen(on)
+        end)
+        Box.screen:AddSlider("FPS Cap (Black Screen)", 5, 60, Util.fpsCap, "FPS", function(v)
+            Util.fpsCap = math.floor(v)
+            saveCfg("fpsCap", Util.fpsCap)
+            applyFps()
+        end)
+        onClose(function()
+            if Util.blackScreen then setBlackScreen(false) end
+        end)
+
+        local MapPick = {
+            map = cfg("joinMap", "Oil Rig"), custom = cfg("joinCustom", ""),
+            enabled = cfg("autoMap", false), override = cfg("mapOverride", false), state = nil,
+        }
+        function MapPick.remote(name)
+            return Remotes and Remotes:FindFirstChild(name)
+        end
+        function MapPick.fire(name, ...)
+            local remote = MapPick.remote(name)
+            if remote then pcall(remote.FireServer, remote, ...) end
+        end
+        function MapPick.target()
+            local want = MapPick.custom ~= "" and MapPick.custom or MapPick.map
+            return (want:gsub("^%s+", ""):gsub("%s+$", ""))
+        end
+        function MapPick.options()
+            local list = {}
+            pcall(function()
+                local prompts = workspace.Game.MapVoting.ProximityPrompts
+                for i = 1, 4 do
+                    local holder = prompts:FindFirstChild("Prompt" .. i)
+                    local prompt = holder and holder:FindFirstChildOfClass("ProximityPrompt")
+                    if prompt and prompt.Enabled and prompt.ObjectText ~= "" then list[#list + 1] = prompt.ObjectText end
+                end
+            end)
+            if #list > 0 then return list end
+            if MapPick.state and type(MapPick.state.Options) == "table" then return MapPick.state.Options end
+            return list
+        end
+        function MapPick.find(options, want)
+            for _, name in ipairs(options) do
+                if string.lower(tostring(name)) == string.lower(want) then return name end
+            end
+            return nil
+        end
+        function MapPick.vote(round, name)
+            if round.voted == name then return end
+            round.voted = name
+            MapPick.fire("MapVoteCast", name)
+            task.wait(0.5)
+            MapPick.fire("MapVoteReady")
+            toast("Voted " .. tostring(name) .. ".", 3)
+        end
+        function MapPick.canChange(round, st)
+            if os.clock() - (round.changedAt or 0) < 3 or st.CanChangeMaps == false then return false end
+            return st.MapChangesRemaining == nil or st.MapChangesRemaining > 0
+        end
+        function MapPick.tryOverride(round, want, st)
+            if not MapPick.override or st.CanOverrideMap == false then return false end
+            if not round.overrideAt then
+                round.overrideAt = os.clock()
+                MapPick.fire("MapOverride", want)
+                toast("Override map: " .. want, 3)
+                return true
+            end
+            if os.clock() - round.overrideAt < 1.5 then return true end
+            MapPick.vote(round, want)
+            return true
+        end
+        function MapPick.step(round)
+            local want, st = MapPick.target(), MapPick.state or {}
+            if want == "" or round.voted then return end
+            local options = MapPick.options()
+            local hit = MapPick.find(options, want)
+            if hit then return MapPick.vote(round, hit) end
+            if MapPick.tryOverride(round, want, st) then return end
+            if not MapPick.enabled then return end
+            if MapPick.canChange(round, st) then
+                round.changedAt = os.clock()
+                MapPick.fire("MapChangeVoteCast", true)
+                toast(("'%s' not offered, changing maps..."):format(want), 3)
+                return
+            end
+            if options[1] and os.clock() - (round.changedAt or 0) >= 4 then
+                toast(("'%s' not offered, no changes left."):format(want), 3)
+                MapPick.vote(round, options[1])
+            end
+        end
+
+        local MAIN_MAPS = {
+            "Ancient Sky Island", "Anchor", "Apocalypse", "Assembly Line", "Asteroid", "Baseplate", "Baseplate Toilet",
+            "Blade Works", "Blox Out", "Castle Valley", "Cathedral", "Chalet", "Coastal Defense", "Cow Annoyance",
+            "Cyber Quarters", "Danger Beach", "Dead End Valley", "Deserted Island", "Fort Summit", "GDI Port City",
+            "Gas Station", "Hakurei Shrine", "Headquarters", "Highrise", "Junction", "Limbo", "Midnight Road",
+            "Military Harbor", "Misleading Pond", "Moon Outpost", "Obscure Island", "Oil Field", "Oil Rig",
+            "Outpost Forge", "Purgatory", "R&D", "Research Base", "Route", "SFOTH", "Scorched Passage", "Secret Forest",
+            "Simulation", "Singularity", "Sorrows Harbor", "Super Secret Forest", "Survival 202", "Treasure Cove",
+            "Unforgiving Winter", "Vapor City", "Vinland", "Volcanic Mishap", "Winter Fort",
+        }
+        local mapOptions = {}
+        pcall(function()
+            local list = require(ReplicatedStorage.TDX_Shared.Common.MapUtilities).GetMainModeMaps()
+            for _, name in ipairs(list) do mapOptions[#mapOptions + 1] = tostring(name) end
+        end)
+        if #mapOptions == 0 then mapOptions = table.clone(MAIN_MAPS) end
+        table.sort(mapOptions)
+        if not table.find(mapOptions, MapPick.map) then table.insert(mapOptions, 1, MapPick.map) end
+
+        Box.map:AddDropdown("Select Map", mapOptions, MapPick.map, storeCfg(MapPick, "map", "joinMap"))
+        Box.map:AddInput("Custom Map Name", "พิมพ์ชื่อด่านเอง (ถ้าไม่อยู่ในรายการ) · เว้นว่าง = ใช้ที่เลือก", MapPick.custom, function(v)
+            MapPick.custom = tostring(v or "")
+            saveCfg("joinCustom", MapPick.custom)
+        end)
+        Box.map:AddToggle("Auto Vote Map", "ห้องโหวตด่าน (Solo / Group): มีด่านที่เลือก = โหวตเลย · ไม่มี = เปลี่ยนด่านจนเจอ (เปลี่ยนหมดแล้วโหวตอันแรก) + Ready", MapPick.enabled, storeCfg(MapPick, "enabled", "autoMap"))
+        Box.map:AddToggle("Override Map (VIP)", "มี VIP: ถ้ามีด่านที่เลือกอยู่แล้วโหวตเลย ไม่มีค่อยบังคับด่านขึ้นมา แล้วโหวต + Ready ให้", MapPick.override, storeCfg(MapPick, "override", "mapOverride"))
+        if IN_MATCH then
+            local update = MapPick.remote("MapVoteStateUpdate")
+            local conn = update and update.OnClientEvent:Connect(function(st)
+                if type(st) == "table" then MapPick.state = st end
+            end)
+            task.spawn(function()
+                local round = {}
+                while alive() do
+                    local open = mapVoteOpen()
+                    if open and (MapPick.enabled or MapPick.override) then
+                        local ok, err = pcall(MapPick.step, round)
+                        if not ok then warn("[Nexara] auto map: " .. tostring(err)) end
+                    elseif not open and next(round) then
+                        round, MapPick.state = {}, nil
+                    end
+                    task.wait(open and 1 or 2)
+                end
+                if conn then conn:Disconnect() end
+            end)
+        end
+
+        if State.autoPlay and IN_MATCH then
+            task.delay(2, function()
+                if alive() and State.autoPlay and not Play.active and not Rec.active then
+                    if startPlayback() and Handles.playToggle then pcall(Handles.playToggle.Set, true) end
+                end
+            end)
+        end
+
+        Drone.silentAim = cfg("droneSilentAim", false)
+        Drone.aimMode = cfg("droneAimMode", "Crosshair")
+        Drone.infAmmo = cfg("droneInfAmmo", false)
+        genv.AltZDrone = Drone
+        local AIM_MODES = { "Crosshair", "Nearest" }
+        if not table.find(AIM_MODES, Drone.aimMode) then Drone.aimMode = AIM_MODES[1] end
+
+        if IN_MATCH then
+            pcall(function()
+                local FPH = Client.UserInputHandler:WaitForChild("FirstPersonHandler", 10)
+                local AH = require(FPH.FirstPersonAttackManager.FirstPersonAttackHandlerClass)
+                local FP = require(FPH)
+                local EC = require(Client.GameClass:WaitForChild("EnemyClass", 10))
+                if rawget(AH, "__altz_orig") == nil then
+                    rawset(AH, "__altz_orig", {
+                        interval = AH._GetCurrentShotInterval, run = AH._RunCurrentState,
+                        reload = AH.Reload, attack = AH._Attack,
+                    })
+                end
+                local O = rawget(AH, "__altz_orig")
+                local function on() return alive() end
+
+                AH._GetCurrentShotInterval = O.interval
+                if rawget(AH, "__altz_projhit") then AH._ProjectileHit = rawget(AH, "__altz_projhit") end
+                local TC = require(Client.GameClass.TowerClass)
+                local OT = rawget(TC, "__altz_orig")
+                if OT then
+                    TC.FirstPersonHitEnemies, TC.FirstPersonFireProjectile = OT.hit, OT.proj
+                end
+
+                AH._RunCurrentState = function(self, dt)
+                    if Drone.infAmmo and (not self.IsProjectile or Drone.infAmmoProj) and on() then
+                        if self.State == 1 then self.State = 3; self.TimeLeftInState = 0 end
+                        if self.MagSize and self.MagSize ~= math.huge then self.ShotsRemaining = self.MagSize end
+                    end
+                    return O.run(self, dt)
+                end
+                AH.Reload = function(self)
+                    if Drone.infAmmo and (not self.IsProjectile or Drone.infAmmoProj) and on() then return end
+                    return O.reload(self)
+                end
+
+                local function aimPart(e)
+                    local part
+                    pcall(function()
+                        local ch = e.Character
+                        if not ch:GetCharacterHasNoHead() then part = ch:GetHead() end
+                    end)
+                    if typeof(part) == "Instance" and part:IsA("BasePart") then return part end
+                    local m = e.Character and e.Character.CharacterModel
+                    if typeof(m) == "Instance" then
+                        return m.PrimaryPart or m:FindFirstChild("HumanoidRootPart") or m:FindFirstChildWhichIsA("BasePart", true)
+                    end
+                    return nil
+                end
+                local Pending = setmetatable({}, { __mode = "k" })
+                local function enemyHp(e)
+                    local ok, v = pcall(function() return e.HealthHandler:GetHealth() end)
+                    return ok and tonumber(v) or math.huge
+                end
+                local function pickTarget(self)
+                    local cam = workspace.CurrentCamera
+                    local towerPos = self.Tower:GetTorsoPosition()
+                    local cross
+                    if Drone.aimMode == "Crosshair" then pcall(function() cross = FP.GetCrosshairPosition() end) end
+                    local cross2 = cross and Vector2.new(cross.X, cross.Y)
+                    local now = os.clock()
+                    local bestScore, best, bestPart, bestPend
+                    for _, e in pairs(EC.GetEnemies()) do
+                        local ok, tgt = pcall(function()
+                            return not e.Destroyed and e:FirstPersonTargetable() and not e:ShouldTakeNoDamage()
+                        end)
+                        local p = ok and tgt and aimPart(e)
+                        if p then
+                            local score
+                            if cross then
+                                local sp, vis = cam:WorldToViewportPoint(p.Position)
+                                score = vis and (Vector2.new(sp.X, sp.Y) - cross2).Magnitude
+                                    or (1e6 + (p.Position - towerPos).Magnitude)
+                            else
+                                score = (p.Position - towerPos).Magnitude
+                            end
+                            local pd = Pending[e]
+                            if pd and now - pd.t > 1.5 then Pending[e] = nil; pd = nil end
+                            if pd and pd.amt >= enemyHp(e) then score += 1e7 end
+                            if not bestScore or score < bestScore then bestScore, best, bestPart, bestPend = score, e, p, pd end
+                        end
+                    end
+                    if best then
+                        local est = (tonumber(self.Damage) or 0) * (tonumber(self.BaseMultiplier) or 1)
+                        Pending[best] = { amt = (bestPend and bestPend.amt or 0) + est, t = now }
+                    end
+                    return best, bestPart
+                end
+                local function silentAttack(self)
+                    if not (on() and (Drone.silentAim or Drone.macroControlling)) then return O.attack(self) end
+                    local e, part = pickTarget(self)
+                    if not e then return O.attack(self) end
+                    local pos = part.Position
+                    local dir = (pos - self.Tower:GetTorsoPosition()).Unit
+                    if self.IsProjectile then self:_AttackProjectile(part, pos, dir)
+                    else self:_AttackHitscan(part, pos, dir) end
+                    self:_BurstAttackHandling()
+                    FP.Attacked(self.Index, self.UseAbilityName, self.AttackConfig.NoTriggerClientTowerAttacked)
+                    return nil
+                end
+                AH._Attack = function(self)
+                    local ok, err = pcall(silentAttack, self)
+                    if not ok then warn("[Nexara Drones] attack error: " .. tostring(err)) end
+                    return nil
+                end
+            end)
+        end
+
+        Box.droneAim:AddToggle("Silent Aim", "ยิงโหมดบังคับเอง (first person) โดนหัวทุกนัดโดยไม่ต้องเล็ง · ใช้ได้ทั้งปืนและจรวด", Drone.silentAim, function(v)
+            Drone.silentAim = v
+            saveCfg("droneSilentAim", v)
+            if v and not IN_MATCH then toast("Drones works only in a match.", 3) end
+        end)
+        Box.droneAim:AddDropdown("Aim Target", AIM_MODES, Drone.aimMode, storeCfg(Drone, "aimMode", "droneAimMode"))
+        Box.droneAim:AddActionRow("Aim Target Info", "Crosshair = ตัวที่ใกล้เป้าเล็งบนจอที่สุด · Nearest = ตัวที่ใกล้โดรนที่สุด (ไม่ต้องหันกล้อง)", UI.Icons.Bell)
+
+        Box.droneFire:AddToggle("Infinite Ammo", "กระสุนไม่หมด ไม่ต้องรีโหลด (เฉพาะปืน · จรวด server นับแม็กเอง เลยไม่มีผลกับจรวด)", Drone.infAmmo, function(v)
+            Drone.infAmmo = v
+            saveCfg("droneInfAmmo", v)
+            if v and not IN_MATCH then toast("Drones works only in a match.", 3) end
+        end)
+
+        do
+            local cfgTab = Window:CreateTab({ Title = "Config", IconId = UI.Icons.Settings, BadgeText = "TDX", LayoutOrder = 7 })
+            local cfgBox = cfgTab:CreateGroupBox("Left", "CONFIGS", nil, UI.Icons.Settings)
+            local CFG_DROPDOWN, NO_CONFIGS = "Select Config", "(no configs saved)"
+            local C = { name = activeName, saveName = nil, saveAt = 0, delName = nil, delAt = 0 }
+            local nameInput = cfgBox:AddInput("Config Name", "พิมพ์ชื่อใหม่แล้วกด Save As New Config · หรือเลือกจากรายการแล้วกด Load", C.name, function(v)
+                C.name = tostring(v)
+            end)
+            local cfgDropdownRow, cfgInfoRow
+            local function rebuild()
+                if cfgDropdownRow then pcall(cfgDropdownRow.Destroy, cfgDropdownRow); cfgDropdownRow = nil end
+                if cfgInfoRow then pcall(cfgInfoRow.Destroy, cfgInfoRow); cfgInfoRow = nil end
+                local names = listConfigs()
+                local options = #names > 0 and names or { NO_CONFIGS }
+                local cur = table.find(names, cleanName(C.name)) and cleanName(C.name) or options[1]
+                cfgBox:AddDropdown(CFG_DROPDOWN, options, cur, function(v)
+                    if v == NO_CONFIGS then return end
+                    C.name = v
+                    if nameInput then nameInput.Text = v end
+                end)
+                cfgDropdownRow = findRowByTitle(CFG_DROPDOWN)
+                if cfgDropdownRow then cfgDropdownRow.LayoutOrder = -2 end
+                local shared = accountsUsing(activeName)
+                local desc = ("ไอดี %s บันทึกอัตโนมัติลง config นี้"):format(Streamer.who())
+                if #shared > 0 then desc = desc .. " · ⚠ ไอดีอื่นใช้ config นี้ด้วย: " .. table.concat(shared, ", ") end
+                cfgInfoRow = cfgBox:AddActionRow("Active (auto save): " .. activeName, desc, UI.Icons.Check)
+                if cfgInfoRow then cfgInfoRow.LayoutOrder = -3 end
+            end
+            local function picked()
+                local raw = tostring(C.name or "")
+                if raw:gsub("%s", "") == "" then toast("Type or select a config name first.", 3); return nil end
+                return cleanName(raw)
+            end
+            local function warnShared(name)
+                local shared = accountsUsing(name)
+                if #shared > 0 then
+                    toast(("⚠ '%s' is also active on %s: both accounts will auto-save into it."):format(name, table.concat(shared, ", ")), 6)
+                end
+            end
+
+            cfgBox:AddActionRow("Save As New Config", "คัดลอกค่าตอนนี้ไปเป็น config ชื่อที่พิมพ์ แล้วไอดีนี้ย้ายไปบันทึกอัตโนมัติลง config นั้นแทน (ชื่อซ้ำ = กด 2 ครั้ง)", UI.Icons.Check, function()
+                local name = picked()
+                if not name then return end
+                if name == activeName then
+                    writeConfigNow()
+                    toast("'" .. name .. "' is already active and auto-saved.", 3)
+                    return
+                end
+                local okf, exists = pcall(isfile, configPath(name))
+                if okf and exists and (C.saveName ~= name or os.clock() - C.saveAt > 4) then
+                    C.saveName, C.saveAt = name, os.clock()
+                    toast("'" .. name .. "' already exists. Click again within 4s to overwrite.", 4)
+                    return
+                end
+                C.saveName = nil
+                if cfgDirty then writeConfigNow() end
+                activeName = name
+                local ok = writeConfigNow()
+                if ok then setAutoLoad(name) end
+                toast(ok and ("Saved '" .. name .. "'. This account now auto-saves into it.") or "Save failed.", 4)
+                if ok then warnShared(name) end
+                rebuild()
+            end)
+            cfgBox:AddActionRow("Load Config", "เปลี่ยนไอดีนี้ไปใช้ config ที่เลือก (บันทึกอัตโนมัติลงอันนั้นต่อ · สคริปต์รีโหลดตัวเอง · playback จะหยุด)", UI.Icons.Refresh, function()
+                local name = picked()
+                if not name then return end
+                if not readConfig(name) then toast("Config '" .. name .. "' not found.", 3); return end
+                if Rec.active then toast("Stop recording first.", 3); return end
+                if not SELF then toast("Can't reload from here. Re-run the script to apply.", 4); return end
+                if cfgDirty then writeConfigNow() end
+                stopPlayback()
+                setAutoLoad(name)
+                warnShared(name)
+                genv.AltZTDXLoadName = name
+                toast("Loading '" .. name .. "'...", 2)
+                task.delay(0.3, function()
+                    local ok, err = pcall(SELF)
+                    if not ok then warn("[Nexara TDX] reload: " .. tostring(err)) end
+                end)
+            end)
+            cfgBox:AddActionRow("Delete Config", "ลบไฟล์ config ที่เลือก (กด 2 ครั้ง · ลบ config ที่ไอดีนี้ใช้อยู่ไม่ได้)", UI.Icons.Refresh, function()
+                local name = picked()
+                if not name then return end
+                if name == activeName then toast("That config is active on this account. Load another one first.", 4); return end
+                if not readConfig(name) then toast("Config '" .. name .. "' not found.", 3); return end
+                if C.delName ~= name or os.clock() - C.delAt > 4 then
+                    C.delName, C.delAt = name, os.clock()
+                    toast("Click again within 4s to delete '" .. name .. "'.", 4)
+                    return
+                end
+                C.delName = nil
+                pcall(delfile, configPath(name))
+                toast("Deleted config '" .. name .. "'.", 3)
+                rebuild()
+            end)
+            cfgBox:AddActionRow("Refresh List", "โหลดรายชื่อ config ใหม่", UI.Icons.Refresh, rebuild)
+            Dash.langBox = cfgBox
+            rebuild()
+        end
+
+        local DASH_FEATURES = {
+            { "Auto Playback", function() return State.autoPlay end },
+            { "Auto Skip", function() return State.autoSkip end },
+            { "Auto Ability", function() return Util.autoAbility end },
+            { "Auto Speed", function() return Util.autoSpeed end },
+            { "Auto Mode", function() return Util.autoMode end },
+            { "Auto Lobby", function() return Util.autoLobby end },
+            { "Solo Only", function() return Util.soloOnly end },
+            { "Shards", function() return Util.autoShard end },
+            { "Anti AFK", function() return Util.antiAfk end },
+            { "Auto Join", function() return Lobby.enabled end },
+            { "Auto Map", function() return MapPick.enabled or MapPick.override end },
+            { "Webhook", function() return Util.hookOn end },
+            { "Silent Aim", function() return Drone.silentAim end },
+            { "Black Screen", function() return Util.blackScreen end },
+            { "Potato", function() return Util.potato end },
+        }
+        local function fmtTime(sec)
+            sec = math.max(0, math.floor(sec))
+            return ("%d:%02d"):format(math.floor(sec / 60), sec % 60)
+        end
+        local function macroProgress()
+            if Rec.active then return Lang.L("Recording · %d steps", "กำลังอัด · %d ขั้น"):format(#Rec.steps) end
+            if Play.active then return Lang.L("Step %d / %d", "ขั้น %d / %d"):format(Play.index, Play.total) end
+            return Lang.L("Idle", "ว่าง")
+        end
+        Dash.statusTh = { Idle = "ว่าง", Recording = "กำลังอัด", Playing = "กำลังเล่น" }
+        local function statusText()
+            if Lang.cur ~= "th" then return State.status end
+            local word, rest = State.status:match("^(%a+)(.*)$")
+            return word and Dash.statusTh[word] and (Dash.statusTh[word] .. rest) or State.status
+        end
+        local function activeFeatures()
+            local on = {}
+            for _, f in ipairs(DASH_FEATURES) do
+                if f[2]() then on[#on + 1] = f[1] end
+            end
+            return #on > 0 and table.concat(on, " · ") or Lang.L("None", "ไม่มี")
+        end
+        local function windowShown()
+            local main = Window and Window.MainWindow
+            return typeof(main) ~= "Instance" or main.Visible
+        end
+        local function updateBlackStatus(wave, cash, status)
+            local bs = blackGui and blackGui:FindFirstChild("Status", true)
+            if not bs then return end
+            local L = Lang.L
+            local text = IN_MATCH and L("Black Screen  ·  Wave %d  ·  $%s  ·  %s", "จอดำ  ·  เวฟ %d  ·  $%s  ·  %s"):format(wave, fmtNum(cash), status) or L("Black Screen  ·  Lobby", "จอดำ  ·  ล็อบบี้")
+            if bs.Text ~= text then bs.Text = text end
+        end
+        local function pingMs()
+            local ok, ping = pcall(player.GetNetworkPing, player)
+            return ok and math.floor((ping or 0) * 2000 + 0.5) or 0
+        end
+        local function macroBar()
+            if Rec.active then return { 0, Lang.L("Recording · %d steps", "กำลังอัด · %d ขั้น"):format(#Rec.steps) } end
+            if Play.total <= 0 then return { 0, Lang.L("Idle", "ว่าง") } end
+            return { Play.index / Play.total, ("%d / %d"):format(Play.index, Play.total) }
+        end
+        local function updateNativeDash(wave, cash, towerCount, status)
+            local s, L = Dash.stat, Lang.L
+            s.status:Set(status)
+            s.wave:Set(IN_MATCH and tostring(wave) or "-")
+            s.cash:Set(IN_MATCH and ("$" .. fmtNum(cash)) or "-")
+            s.time:Set(IN_MATCH and fmtTime(os.clock() - Dash.matchStart) or L("Lobby", "ล็อบบี้"))
+            s.towers:Set(IN_MATCH and tostring(towerCount) or "-")
+            s.macro:Set(cleanName(State.macroName))
+            s.progress:Set(macroBar())
+            local wins, losses = cfg("statWins", 0), cfg("statLosses", 0)
+            local total = wins + losses
+            s.results:Set(L("%dW / %dL", "ชนะ %d / แพ้ %d"):format(wins, losses))
+            s.winrate:Set({ total > 0 and wins / total or 0, total > 0 and ("%d%% · %d"):format(math.floor(wins / total * 100 + 0.5), total) or "-" })
+            s.perf:Set(("%d · %d ms"):format(Dash.fps, pingMs()))
+            s.features:Set(activeFeatures())
+        end
+        local function updateDashboard()
+            if not windowShown() then
+                if blackGui then updateBlackStatus(getWave(), math.floor(getCash()), statusText()) end
+                return
+            end
+            local wave, cash = getWave(), math.floor(getCash())
+            local towerCount = 0
+            for _ in pairs(myTowers()) do towerCount += 1 end
+            local progress = macroProgress()
+            local L, status = Lang.L, statusText()
+            if statusLabel then
+                local line = IN_MATCH and L("%s | Wave %d | $%d | %s", "%s | เวฟ %d | $%d | %s"):format(status, wave, cash, progress)
+                    or L("Lobby | pick a macro · join a match to Record / Playback", "Lobby | เลือก macro ได้ · เข้าด่านเพื่อ Record / Playback")
+                if statusLabel.Text ~= line then statusLabel.Text = line end
+            end
+            if Dash.stat then
+                updateNativeDash(wave, cash, towerCount, status)
+                updateBlackStatus(wave, cash, status)
+                return
+            end
+            local where = IN_MATCH and L("Wave %d · $%s · %s", "เวฟ %d · $%s · %s"):format(wave, fmtNum(cash), fmtTime(os.clock() - Dash.matchStart)) or L("Lobby", "ล็อบบี้")
+            setDashRow(Dash.status, L("Status: ", "สถานะ: ") .. status, IN_MATCH and L("In match", "อยู่ในด่าน") or L("Lobby · Record / Playback need a match", "ล็อบบี้ · อัด / เล่นต้องอยู่ในด่าน"))
+            setDashRow(Dash.match, L("Match", "แมตช์"), where)
+            setDashRow(Dash.towers, L("Towers: %d", "ป้อม: %d"):format(towerCount), IN_MATCH and L("Own towers on the map", "ป้อมของเราบนแมพ") or "-")
+            setDashRow(Dash.macro, L("Macro: ", "มาโคร: ") .. cleanName(State.macroName), progress)
+            local wins, losses = cfg("statWins", 0), cfg("statLosses", 0)
+            local total = wins + losses
+            setDashRow(Dash.results, L("Results: %dW / %dL", "ผล: ชนะ %d / แพ้ %d"):format(wins, losses),
+                total > 0 and L("Win rate %d%% · %d matches (config %s)", "อัตราชนะ %d%% · %d แมตช์ (config %s)"):format(math.floor(wins / total * 100 + 0.5), total, activeName)
+                or L("No finished matches yet", "ยังไม่มีแมตช์ที่จบ"))
+            local ping = math.floor((player:GetNetworkPing() or 0) * 2000 + 0.5)
+            setDashRow(Dash.perf, ("FPS %d · Ping %d ms"):format(Dash.fps, ping), L("Players in server: %d", "ผู้เล่นในเซิร์ฟ: %d"):format(#Players:GetPlayers()))
+            setDashRow(Dash.features, L("Active Features", "ฟีเจอร์ที่เปิดอยู่"), activeFeatures())
+            updateBlackStatus(wave, cash, status)
+        end
+        do
+            local frames, fpsConn = 0, nil
+            fpsConn = RunService.RenderStepped:Connect(function()
+                if not alive() then fpsConn:Disconnect(); return end
+                frames += 1
+            end)
+            task.spawn(function()
+                local last = os.clock()
+                while alive() do
+                    local now = os.clock()
+                    if now - last >= 1 then
+                        Dash.fps, frames, last = math.floor(frames / (now - last) + 0.5), 0, now
+                    end
+                    pcall(updateDashboard)
+                    task.wait(0.5)
+                end
+            end)
+            local function addLangRow(box)
+                box:AddActionRow("ภาษา / Language: English ⇄ ไทย", "สลับภาษา UI · Switch the UI language", UI.Icons.Settings, function()
+                    Lang.set(Lang.cur == "th" and "en" or "th")
+                    saveCfg("lang", Lang.cur)
+                    pcall(updateDashboard)
+                    if Handles.rebuildDropdown then pcall(Handles.rebuildDropdown) end
+                    toast(Lang.L("Language: English", "ภาษา: ไทย"), 2)
+                end)
+            end
+            addLangRow(Dash.quick)
+            Dash.addLangRow = addLangRow
+            Dash.quick:AddToggle("Streamer Mode", "ซ่อนชื่อเรา: ทุกที่ที่มีชื่อ/ชื่อแสดงของเราจะเขียนว่า Nexara", Streamer.on, function(on)
+                Streamer.set(on)
+                toast(on and "Streamer Mode on." or "Streamer Mode off.", 2)
+            end)
+            Dash.quick:AddActionRow("Discord", Streamer.DISCORD .. " · กดเพื่อคัดลอกลิงก์", UI.Icons.Copy, function()
+                local copy = setclipboard or toclipboard or (syn and syn.write_clipboard)
+                if not copy or not pcall(copy, Streamer.DISCORD) then
+                    toast(Streamer.DISCORD, 6)
+                    return
+                end
+                toast("Discord link copied.", 2)
+            end)
+            Dash.quick:AddActionRow("Stop All", "หยุดอัด (บันทึกให้) + หยุดเล่น macro ทันที", UI.Icons.Refresh, function()
+                if Rec.active then stopRecording(true) end
+                stopPlayback()
+                if Handles.recordToggle then pcall(Handles.recordToggle.Set, false) end
+                if Handles.playToggle then pcall(Handles.playToggle.Set, false) end
+                toast("Stopped recording / playback.", 2)
+            end)
+            local resetAt = 0
+            Dash.quick:AddActionRow("Reset Results", "ล้างสถิติ ชนะ/แพ้ ของ config นี้ (กด 2 ครั้ง)", UI.Icons.Refresh, function()
+                if os.clock() - resetAt > 4 then
+                    resetAt = os.clock()
+                    toast("Click again within 4s to reset results.", 3)
+                    return
+                end
+                resetAt = 0
+                saveCfg("statWins", 0)
+                saveCfg("statLosses", 0)
+                toast("Results reset.", 2)
+            end)
+            Dash.quick:AddActionRow("Update Now", "Check for a new version and install it", UI.Icons.Refresh, function()
+                if Updater.check(true) then Updater.apply() end
+            end)
+        end
+
+        if Dash.langBox and Dash.addLangRow then Dash.addLangRow(Dash.langBox) end
+        Lang.attach()
+        Window:AddNavHeader("PREFERENCES", 8)
+        Window:CreateDualColumnSettings(Window:CreateTab({ Title = "System & Theme", IconId = UI.Icons.Settings, LayoutOrder = 9 }))
+        task.spawn(function()
+            task.wait(5)
+            while alive() do
+                pcall(Updater.check, false)
+                task.wait(Updater.CHECK_EVERY)
+            end
+        end)
+        toast(IN_MATCH and "Loaded. Record a run once, then Playback."
+            or "Loaded in Lobby. Saved macros are listed; join a match to Record / Playback.", 4)
