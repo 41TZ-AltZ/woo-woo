@@ -1550,6 +1550,7 @@
             Box.screen = perfTab:CreateGroupBox("Right", "SCREEN", nil, UI.Icons.Dashboard)
         end
 
+        do
         local MANUAL_FLAGS = { "IsManualAimRetargeting", "IsManualAimAtPath", "IsManualAimAtGround",
             "IsManualAimAtGroundDirectional", "IsManualRelocation", "IsManualAimAtTower",
             "IsManualAimAtEnemy", "IsManualRotation", "IsDirectControl" }
@@ -1670,6 +1671,8 @@
                 task.wait(0.5)
             end
         end)
+
+        end
 
         local EVENT_MODE = "Event"
         local MODES = { "Easy", "Intermediate", "Elite", "Expert", "Endless", "Party", EVENT_MODE }
