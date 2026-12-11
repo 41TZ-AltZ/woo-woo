@@ -373,6 +373,8 @@
             ["วิ่งไปเก็บ Calamity Shard ทันทีที่ดรอปในแมพ (วิ่งเอง ไม่วาป)"] = "Runs to collect Calamity Shards as soon as they drop (walks, no teleport)",
             ["Auto Collect Shards works only in a match."] = "เก็บ Shard อัตโนมัติได้เฉพาะในด่าน",
             ["Shard Run Speed"] = "ความเร็ววิ่งเก็บ Shard",
+            ["Anti-Cheat Bypass"] = "ป้องกันระบบตรวจจับ (Bypass AC)",
+            ["ป้องกันตรวจจับ: ปลอมค่า WalkSpeed · ปิดเช็ก Error/Log · กัน Kick/Remote ตรวจจับ · ซ่อน Hook"] = "Anti-cheat bypass: spoofs WalkSpeed · blocks Kick / AC remotes · silences Log / Error listeners · hides module hooks",
             ["Anti AFK"] = "กันโดนเตะ AFK",
             ["กันโดนเตะออกเพราะไม่ได้ขยับ (AFK 20 นาที)"] = "Prevents the idle kick (20 min AFK)",
             ["Delete Enemy Animations"] = "ลบอนิเมชันศัตรู",
@@ -690,6 +692,285 @@
         end)
 
         Lang.cur = cfg("lang", "en") == "th" and "th" or "en"
+
+        local AC = {}
+        do
+            local LogService = game:GetService("LogService")
+            local ScriptContext = game:GetService("ScriptContext")
+            local wrapC = type(newcclosure) == "function" and newcclosure or function(fn) return fn end
+            local isCaller = type(checkcaller) == "function" and checkcaller or nil
+            local getMethod = type(getnamecallmethod) == "function" and getnamecallmethod or nil
+            local isExec = (type(isexecutorclosure) == "function" and isexecutorclosure)
+                or (type(is_synapse_function) == "function" and is_synapse_function)
+
+            local state = rawget(genv, "__NexaraTDX_AC")
+            if type(state) ~= "table" then
+                state = {
+                    enabled = true,
+                    hooksInstalled = false,
+                    kickHooked = false,
+                    internalWrite = false,
+                    spoofingWalkSpeed = setmetatable({}, { __mode = "k" }),
+                    realWalkSpeed = setmetatable({}, { __mode = "k" }),
+                    disabledHumConns = setmetatable({}, { __mode = "k" }),
+                    disabledLogConns = {},
+                    blockedRemotes = setmetatable({}, { __mode = "k" }),
+                    origModules = setmetatable({}, { __mode = "k" }),
+                    droneHooked = setmetatable({}, { __mode = "k" }),
+                    droneHandlers = setmetatable({}, { __mode = "k" }),
+                }
+                rawset(genv, "__NexaraTDX_AC", state)
+            end
+            AC.state = state
+            AC.enabled = cfg("antiCheatBypass", true)
+            state.enabled = AC.enabled
+
+            local BLOCKED_REMOTE_PATTERNS = {
+                "anticheat", "anti_cheat", "anti%-cheat", "exploit", "cheater", "tamper",
+                "hackdetect", "speedhack", "teleportdetect", "clientkick", "reportcheat",
+                "banplayer", "acreport", "acflag", "accheck", "securitycheck", "flagplayer",
+            }
+            local LEAK_KEYWORDS = { "nexara", "altz", "starhub", "hookmetamethod", "newcclosure" }
+
+            local function fromCaller()
+                return state.internalWrite or (isCaller ~= nil and isCaller())
+            end
+
+            local function isGameConn(conn)
+                local fn = conn and conn.Function
+                if type(fn) ~= "function" then return false end
+                if isExec then
+                    local ok, mine = pcall(isExec, fn)
+                    if ok and mine then return false end
+                end
+                return true
+            end
+
+            local function isBlockedRemote(self)
+                local cached = state.blockedRemotes[self]
+                if cached ~= nil then return cached end
+                local blocked = false
+                if typeof(self) == "Instance" and (self:IsA("RemoteEvent") or self:IsA("RemoteFunction") or self:IsA("UnreliableRemoteEvent")) then
+                    local low = string.lower(self.Name)
+                    for _, pat in ipairs(BLOCKED_REMOTE_PATTERNS) do
+                        if string.find(low, pat) then
+                            blocked = true
+                            break
+                        end
+                    end
+                end
+                state.blockedRemotes[self] = blocked
+                return blocked
+            end
+
+            local function hasLeakString(...)
+                local n = select("#", ...)
+                local lim = n < 4 and n or 4
+                for i = 1, lim do
+                    local v = select(i, ...)
+                    if type(v) == "string" and #v >= 4 then
+                        local low = string.lower(v)
+                        for _, kw in ipairs(LEAK_KEYWORDS) do
+                            if string.find(low, kw, 1, true) then return true end
+                        end
+                    end
+                end
+                return false
+            end
+
+            function AC.silenceLogs()
+                if not state.enabled or type(getconnections) ~= "function" then return end
+                for _, sig in ipairs({ ScriptContext.Error, LogService.MessageOut }) do
+                    local ok, conns = pcall(getconnections, sig)
+                    if ok and type(conns) == "table" then
+                        for _, c in ipairs(conns) do
+                            if isGameConn(c) and c.Enabled ~= false then
+                                if pcall(c.Disable, c) then
+                                    state.disabledLogConns[#state.disabledLogConns + 1] = c
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+
+            function AC.restoreLogs()
+                for i = #state.disabledLogConns, 1, -1 do
+                    local c = state.disabledLogConns[i]
+                    state.disabledLogConns[i] = nil
+                    pcall(c.Enable, c)
+                end
+            end
+
+            function AC.disableIdled(plr)
+                if not state.enabled or type(getconnections) ~= "function" then return false end
+                local ok, conns = pcall(getconnections, plr.Idled)
+                if not ok or type(conns) ~= "table" then return false end
+                local disabled = false
+                for _, c in ipairs(conns) do
+                    if isGameConn(c) then
+                        if pcall(c.Disable, c) then disabled = true end
+                    end
+                end
+                return disabled
+            end
+
+            function AC.installHooks()
+                if not state.hooksInstalled and type(hookmetamethod) == "function" and getMethod then
+                    state.hooksInstalled = true
+                    local origNamecall
+                    local okNc, retNc = pcall(hookmetamethod, game, "__namecall", wrapC(function(self, ...)
+                        local method = getMethod()
+                        if state.enabled and not fromCaller() then
+                            if (method == "Kick" or method == "kick") and self == player then
+                                return nil
+                            end
+                            if method == "FireServer" or method == "InvokeServer" then
+                                if isBlockedRemote(self) or hasLeakString(...) then
+                                    return nil
+                                end
+                            elseif method == "GetLogHistory" and self == LogService then
+                                if type(setnamecallmethod) == "function" then setnamecallmethod(method) end
+                                local hist = origNamecall(self, ...)
+                                if type(hist) ~= "table" then return hist end
+                                local clean = {}
+                                for _, entry in ipairs(hist) do
+                                    local msg = type(entry) == "table" and entry.message
+                                    if type(msg) ~= "string" or not hasLeakString(msg) then
+                                        clean[#clean + 1] = entry
+                                    end
+                                end
+                                return clean
+                            end
+                        end
+                        return origNamecall(self, ...)
+                    end))
+                    if okNc and type(retNc) == "function" then origNamecall = retNc end
+
+                    local origIndex
+                    local okIdx, retIdx = pcall(hookmetamethod, game, "__index", wrapC(function(self, key)
+                        if key == "WalkSpeed" and state.enabled and state.spoofingWalkSpeed[self] and not fromCaller() then
+                            return state.realWalkSpeed[self] or 16
+                        end
+                        return origIndex(self, key)
+                    end))
+                    if okIdx and type(retIdx) == "function" then origIndex = retIdx end
+
+                    local origNewIdx
+                    local okNi, retNi = pcall(hookmetamethod, game, "__newindex", wrapC(function(self, key, value)
+                        if key == "WalkSpeed" and state.enabled and state.spoofingWalkSpeed[self] and not fromCaller() then
+                            if type(value) == "number" then state.realWalkSpeed[self] = value end
+                            return
+                        end
+                        return origNewIdx(self, key, value)
+                    end))
+                    if okNi and type(retNi) == "function" then origNewIdx = retNi end
+                end
+
+                if not state.kickHooked and type(hookfunction) == "function" then
+                    state.kickHooked = true
+                    local origKick
+                    local okK, retK = pcall(hookfunction, player.Kick, wrapC(function(self, ...)
+                        if state.enabled and self == player and not fromCaller() then
+                            return nil
+                        end
+                        return origKick(self, ...)
+                    end))
+                    if okK and type(retK) == "function" then origKick = retK end
+                end
+            end
+
+            function AC.beginShardSpeed(hum, targetSpeed)
+                if not hum or not hum.Parent then return end
+                if not state.spoofingWalkSpeed[hum] then
+                    state.realWalkSpeed[hum] = hum.WalkSpeed
+                end
+                if state.enabled and type(getconnections) == "function" and not state.disabledHumConns[hum] then
+                    local suppressed = {}
+                    local okSig, sig = pcall(hum.GetPropertyChangedSignal, hum, "WalkSpeed")
+                    for _, s in ipairs({ okSig and sig or nil, hum.Changed }) do
+                        if s then
+                            local okC, conns = pcall(getconnections, s)
+                            if okC and type(conns) == "table" then
+                                for _, c in ipairs(conns) do
+                                    if isGameConn(c) and c.Enabled ~= false and pcall(c.Disable, c) then
+                                        suppressed[#suppressed + 1] = c
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    state.disabledHumConns[hum] = suppressed
+                end
+                state.spoofingWalkSpeed[hum] = state.enabled or nil
+                local prev = state.internalWrite
+                state.internalWrite = true
+                pcall(function()
+                    hum.WalkSpeed = math.max(state.realWalkSpeed[hum] or hum.WalkSpeed, targetSpeed)
+                end)
+                state.internalWrite = prev
+            end
+
+            function AC.endShardSpeed(hum)
+                if not hum then return end
+                local real = state.realWalkSpeed[hum]
+                state.spoofingWalkSpeed[hum] = nil
+                if hum.Parent and type(real) == "number" then
+                    local prev = state.internalWrite
+                    state.internalWrite = true
+                    pcall(function() hum.WalkSpeed = real end)
+                    state.internalWrite = prev
+                end
+                local suppressed = state.disabledHumConns[hum]
+                state.disabledHumConns[hum] = nil
+                if suppressed then
+                    task.defer(function()
+                        for _, c in ipairs(suppressed) do pcall(c.Enable, c) end
+                    end)
+                end
+            end
+
+            function AC.getOrigModule(mod, capture)
+                local entry = state.origModules[mod]
+                if not entry then
+                    entry = capture()
+                    state.origModules[mod] = entry
+                end
+                return entry
+            end
+
+            function AC.wrapClosure(fn)
+                return wrapC(fn)
+            end
+
+            function AC.setEnabled(on)
+                AC.enabled = on == true
+                state.enabled = AC.enabled
+                if AC.enabled then
+                    AC.installHooks()
+                    AC.silenceLogs()
+                else
+                    AC.restoreLogs()
+                    for hum in pairs(state.spoofingWalkSpeed) do
+                        AC.endShardSpeed(hum)
+                    end
+                end
+            end
+
+            if AC.enabled then
+                AC.installHooks()
+                AC.silenceLogs()
+            end
+            onClose(function()
+                for hum in pairs(state.spoofingWalkSpeed) do
+                    AC.endShardSpeed(hum)
+                end
+                for _, h in pairs(state.droneHandlers) do
+                    if type(h) == "table" then h.run, h.reload, h.attack = nil, nil, nil end
+                end
+            end)
+        end
+
         local State = {
             macroName = cfg("macroName", "default"),
             status = "Idle",
@@ -1444,24 +1725,29 @@
         function Streamer.who()
             return Streamer.on and Streamer.ALIAS or player.Name
         end
+        Streamer.TEXT_CLASSES = { TextLabel = true, TextButton = true, TextBox = true }
         function Streamer.names()
+            local key = tostring(player.DisplayName) .. "\0" .. tostring(player.Name)
+            if Streamer.namesKey == key then return Streamer.nameList end
             local list = {}
             for _, n in ipairs({ player.DisplayName, player.Name }) do
-                if type(n) == "string" and #n >= 3 and n ~= Streamer.ALIAS and not table.find(list, n) then list[#list + 1] = n end
+                if type(n) == "string" and #n >= 3 and n ~= Streamer.ALIAS and not (list[1] and list[1].plain == n) then
+                    list[#list + 1] = { plain = n, pat = (n:gsub("[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0")) }
+                end
             end
-            table.sort(list, function(a, b) return #a > #b end)
+            table.sort(list, function(a, b) return #a.plain > #b.plain end)
+            Streamer.namesKey, Streamer.nameList = key, list
             return list
         end
         function Streamer.mask(text)
             if type(text) ~= "string" or text == "" then return text end
             for _, n in ipairs(Streamer.names()) do
-                local pat = n:gsub("[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0")
-                text = text:gsub(pat, Streamer.ALIAS)
+                if text:find(n.plain, 1, true) then text = text:gsub(n.pat, Streamer.ALIAS) end
             end
             return text
         end
         function Streamer.apply(inst)
-            if not (inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox")) then return end
+            if not Streamer.TEXT_CLASSES[inst.ClassName] then return end
             local ok, cur = pcall(function() return inst.Text end)
             if not ok then return end
             local masked = Streamer.mask(cur)
@@ -1501,7 +1787,9 @@
             Streamer.disconnect()
             for _, root in ipairs(Streamer.roots()) do
                 local ok, c = pcall(function()
-                    return root.DescendantAdded:Connect(function(d) task.defer(pcall, Streamer.apply, d) end)
+                    return root.DescendantAdded:Connect(function(d)
+                        if Streamer.TEXT_CLASSES[d.ClassName] then task.defer(pcall, Streamer.apply, d) end
+                    end)
                 end)
                 if ok and c then Streamer.conns[#Streamer.conns + 1] = c end
             end
@@ -2320,6 +2608,11 @@
             end
         end)
 
+        Box.match:AddToggle("Anti-Cheat Bypass", "ป้องกันตรวจจับ: ปลอมค่า WalkSpeed · ปิดเช็ก Error/Log · กัน Kick/Remote ตรวจจับ · ซ่อน Hook", AC.enabled, function(on)
+            AC.setEnabled(on)
+            saveCfg("antiCheatBypass", AC.enabled)
+        end)
+
         Util.autoShard = cfg("autoShard", true)
         Util.shardSpeed = cfg("shardSpeed", 50)
         Box.farm:AddToggle("Auto Collect Shards", "วิ่งไปเก็บ Calamity Shard ทันทีที่ดรอปในแมพ (วิ่งเอง ไม่วาป)", Util.autoShard, function(on)
@@ -2364,7 +2657,7 @@
             for _, wp in ipairs(points) do
                 if done() then break end
                 if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
-                hum.WalkSpeed = math.max(hum.WalkSpeed, Util.shardSpeed)
+                AC.beginShardSpeed(hum, Util.shardSpeed)
                 hum:MoveTo(wp.Position)
                 local stepEnd = os.clock() + 3
                 while not done() and os.clock() < stepEnd and ((hrp.Position - wp.Position) * FLAT).Magnitude > 2.5 do
@@ -2382,7 +2675,6 @@
                         local hum = char and char:FindFirstChildOfClass("Humanoid")
                         if not (hrp and hum and hum.Health > 0) then return end
                         local walked = false
-                        local normalSpeed = hum.WalkSpeed
                         while alive() and Util.autoShard and not controlledHash() do
                             local best, bestD
                             for _, p in ipairs(pendingShards()) do
@@ -2396,9 +2688,9 @@
                             task.wait(0.4)
                             if best.Parent and best.Transparency < 1 then Util.shardSkip[best] = os.clock() end
                         end
-                        if walked and hum.Parent then
-                            hum.WalkSpeed = normalSpeed
-                            hum:MoveTo(hrp.Position)
+                        if walked then
+                            AC.endShardSpeed(hum)
+                            if hum.Parent then hum:MoveTo(hrp.Position) end
                         end
                     end)
                 end
@@ -2407,8 +2699,13 @@
         end)
 
         Util.antiAfk = cfg("antiAfk", true)
-        Box.farm:AddToggle("Anti AFK", "กันโดนเตะออกเพราะไม่ได้ขยับ (AFK 20 นาที)", Util.antiAfk, storeCfg(Util, "antiAfk"))
+        Box.farm:AddToggle("Anti AFK", "กันโดนเตะออกเพราะไม่ได้ขยับ (AFK 20 นาที)", Util.antiAfk, function(on)
+            Util.antiAfk = on
+            saveCfg("antiAfk", on)
+            if on and AC.enabled then AC.disableIdled(player) end
+        end)
         do
+            if Util.antiAfk and AC.enabled then AC.disableIdled(player) end
             local VirtualUser = game:GetService("VirtualUser")
             local idleConn
             idleConn = player.Idled:Connect(function()
@@ -2417,6 +2714,7 @@
                     return
                 end
                 if not Util.antiAfk then return end
+                if AC.enabled and AC.disableIdled(player) then return end
                 pcall(function()
                     VirtualUser:CaptureController()
                     VirtualUser:ClickButton2(Vector2.new())
@@ -2873,31 +3171,40 @@
                 local AH = require(FPH.FirstPersonAttackManager.FirstPersonAttackHandlerClass)
                 local FP = require(FPH)
                 local EC = require(Client.GameClass:WaitForChild("EnemyClass", 10))
-                if rawget(AH, "__altz_orig") == nil then
-                    rawset(AH, "__altz_orig", {
+                local TC = require(Client.GameClass.TowerClass)
+
+                local legacyAH = rawget(AH, "__altz_orig")
+                if legacyAH ~= nil then rawset(AH, "__altz_orig", nil) end
+                local legacyProj = rawget(AH, "__altz_projhit")
+                if legacyProj ~= nil then rawset(AH, "__altz_projhit", nil) end
+                local legacyTC = rawget(TC, "__altz_orig")
+                if legacyTC ~= nil then rawset(TC, "__altz_orig", nil) end
+
+                local O = AC.getOrigModule(AH, function()
+                    if type(legacyAH) == "table" then return legacyAH end
+                    return {
                         interval = AH._GetCurrentShotInterval, run = AH._RunCurrentState,
                         reload = AH.Reload, attack = AH._Attack,
-                    })
-                end
-                local O = rawget(AH, "__altz_orig")
+                    }
+                end)
                 local function on() return alive() end
 
-                AH._GetCurrentShotInterval = O.interval
-                if rawget(AH, "__altz_projhit") then AH._ProjectileHit = rawget(AH, "__altz_projhit") end
-                local TC = require(Client.GameClass.TowerClass)
-                local OT = rawget(TC, "__altz_orig")
-                if OT then
-                    TC.FirstPersonHitEnemies, TC.FirstPersonFireProjectile = OT.hit, OT.proj
+                if not AC.state.droneHooked[AH] then
+                    AH._GetCurrentShotInterval = O.interval
+                    if legacyProj then AH._ProjectileHit = legacyProj end
+                    if type(legacyTC) == "table" then
+                        TC.FirstPersonHitEnemies, TC.FirstPersonFireProjectile = legacyTC.hit, legacyTC.proj
+                    end
                 end
 
-                AH._RunCurrentState = function(self, dt)
+                local function runHandler(self, dt)
                     if Drone.infAmmo and (not self.IsProjectile or Drone.infAmmoProj) and on() then
                         if self.State == 1 then self.State = 3; self.TimeLeftInState = 0 end
                         if self.MagSize and self.MagSize ~= math.huge then self.ShotsRemaining = self.MagSize end
                     end
                     return O.run(self, dt)
                 end
-                AH.Reload = function(self)
+                local function reloadHandler(self)
                     if Drone.infAmmo and (not self.IsProjectile or Drone.infAmmoProj) and on() then return end
                     return O.reload(self)
                 end
@@ -2966,10 +3273,35 @@
                     FP.Attacked(self.Index, self.UseAbilityName, self.AttackConfig.NoTriggerClientTowerAttacked)
                     return nil
                 end
-                AH._Attack = function(self)
+                local function attackHandler(self)
                     local ok, err = pcall(silentAttack, self)
                     if not ok then warn("[Nexara Drones] attack error: " .. tostring(err)) end
                     return nil
+                end
+
+                AC.state.droneHandlers[AH] = { run = runHandler, reload = reloadHandler, attack = attackHandler }
+                if not AC.state.droneHooked[AH] then
+                    AC.state.droneHooked[AH] = true
+                    local function hookMethod(key, origFn, handlerKey)
+                        local proxy = AC.wrapClosure(function(self, ...)
+                            local h = AC.state.droneHandlers[AH]
+                            local fn = h and h[handlerKey]
+                            if fn then return fn(self, ...) end
+                            return origFn(self, ...)
+                        end)
+                        if AC.enabled and type(hookfunction) == "function" then
+                            local okH, ret = pcall(hookfunction, origFn, proxy)
+                            if okH and type(ret) == "function" then
+                                origFn = ret
+                                return origFn
+                            end
+                        end
+                        AH[key] = proxy
+                        return origFn
+                    end
+                    O.run = hookMethod("_RunCurrentState", O.run, "run")
+                    O.reload = hookMethod("Reload", O.reload, "reload")
+                    O.attack = hookMethod("_Attack", O.attack, "attack")
                 end
             end)
         end
@@ -3098,6 +3430,7 @@
             { "Solo Only", function() return Util.soloOnly end },
             { "Shards", function() return Util.autoShard end },
             { "Anti AFK", function() return Util.antiAfk end },
+            { "AC Bypass", function() return AC.enabled end },
             { "Auto Join", function() return Lobby.enabled end },
             { "Auto Map", function() return MapPick.enabled or MapPick.override end },
             { "Webhook", function() return Util.hookOn end },
