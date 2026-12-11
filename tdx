@@ -564,7 +564,9 @@
         end
         function Updater.fetchLatest()
             local body = fetch(Updater.VERSION_URL .. "?t=" .. tostring(os.time()))
-            return type(body) == "string" and body:match("^%s*(%d+[%d%.]*)") or nil
+            -- Only a bare "x.y[.z]" counts: an error page such as "404: Not Found"
+            -- would otherwise parse as version 404 and prompt a bogus update.
+            return type(body) == "string" and body:match("^%s*(%d+%.%d+[%d%.]*)%s*$") or nil
         end
         function Updater.check(manual)
             local latest = Updater.fetchLatest()
@@ -2255,24 +2257,38 @@
             end
             return nil
         end
+        function Preset.selectButtons(node)
+            local found = {}
+            for _, d in ipairs(Scan.query(node, "GuiButton")) do
+                local text = d:IsA("GuiButton") and Preset.labelOf(d):lower()
+                if text == "select" or text == "selected" then found[#found + 1] = d end
+            end
+            return found
+        end
+        -- The card is the closest ancestor holding exactly one Select button. An
+        -- ancestor holding several is the shared card list: stop there, or the
+        -- first card's button (Assault) would be returned for every preset.
         function Preset.selectButtonNear(label)
             local node = label.Parent
-            for _ = 1, 4 do
+            for _ = 1, 6 do
                 if not node then return nil end
-                for _, d in ipairs(Scan.query(node, "GuiButton")) do
-                    local text = d:IsA("GuiButton") and Preset.labelOf(d):lower()
-                    if text == "select" or text == "selected" then return d end
-                end
+                local found = Preset.selectButtons(node)
+                if #found == 1 then return found[1] end
+                if #found > 1 then return nil end
                 node = node.Parent
             end
             return nil
         end
+        -- A card title ("SUPPORT") wins over a description that only mentions the word.
         function Preset.cardButton(root, key)
+            local loose
             for _, d in ipairs(Scan.query(root, "TextLabel")) do
-                local btn = d:IsA("TextLabel") and d.Text:lower():find(key, 1, true) and Preset.selectButtonNear(d)
-                if btn then return btn end
+                local text = d:IsA("TextLabel") and d.Text:lower() or ""
+                local btn = text:find(key, 1, true) and Preset.selectButtonNear(d)
+                if btn and text:sub(1, #key) == key then return btn end
+                loose = loose or btn or nil
             end
-            return nil
+            return loose
         end
         function Preset.fire(signal)
             if getconnections then
@@ -2288,14 +2304,24 @@
         function Preset.click(btn)
             return Preset.fire(btn.Activated) or Preset.fire(btn.MouseButton1Click) or Preset.fire(btn.MouseButton1Down)
         end
+        -- The screen fades in and fills its cards over a moment, so presses wait
+        -- SETTLE seconds after it shows. A card press counts as done only once its
+        -- button reads "SELECTED"; until then it is retried every RETRY seconds.
+        Preset.SETTLE, Preset.RETRY, Preset.MAX_TRIES = 1.5, 2, 4
+        function Preset.reset()
+            Preset.handled, Preset.shownAt, Preset.tries, Preset.retryAt = nil, nil, 0, 0
+        end
         function Preset.press(root)
             local own = Preset.choice == PRESETS[1]
             local btn = own and Preset.buttonByText(root, "skip") or (not own and Preset.cardButton(root, PRESET_KEYS[Preset.choice]))
             if not btn then return false end
             if not own and Preset.labelOf(btn):lower() == "selected" then return true end
+            if Preset.tries >= Preset.MAX_TRIES then return true end
+            if os.clock() < Preset.retryAt then return false end
+            Preset.tries, Preset.retryAt = Preset.tries + 1, os.clock() + Preset.RETRY
             if not Preset.click(btn) then return false end
-            toast("Tower preset: " .. Preset.choice, 3)
-            return true
+            if Preset.tries == 1 then toast("Tower preset: " .. Preset.choice, 3) end
+            return own
         end
         function Preset.tick(started)
             if not Preset.title or not Preset.title.Parent then
@@ -2304,10 +2330,13 @@
                 Preset.title = Preset.findTitle(player.PlayerGui)
                 if not Preset.title then return end
             end
-            if not Preset.shown(Preset.title) then Preset.handled = nil; return end
+            if not Preset.shown(Preset.title) then Preset.reset(); return end
             if Preset.handled then return end
+            Preset.shownAt = Preset.shownAt or os.clock()
+            if os.clock() - Preset.shownAt < Preset.SETTLE then return end
             Preset.handled = Preset.press(Preset.screenOf(Preset.title))
         end
+        Preset.reset()
         function Preset.remoteNames()
             local names = {}
             for _, folderName in ipairs({ "Remotes", "Network" }) do
@@ -2327,12 +2356,12 @@
         Box.preset:AddLabel("Own Loadout = SKIP & USE OWN LOADOUT (the game lowers rewards)")
         Box.preset:AddDropdown("Tower Preset", PRESETS, Preset.choice, function(choice)
             Preset.choice = choice
-            Preset.handled = nil
+            Preset.reset()
             saveCfg("towerPreset", choice)
         end)
         Box.preset:AddToggle("Auto Select Preset", "ในด่าน: เจอจอ SELECT A TOWER PRESET จะกดเลือก loadout ที่ตั้งไว้ให้", Preset.enabled, function(on)
             Preset.enabled = on
-            Preset.handled = nil
+            Preset.reset()
             saveCfg("autoPreset", on)
         end)
         task.spawn(function()
