@@ -1762,9 +1762,15 @@
             pcall(function() list[#list + 1] = game:GetService("CoreGui") end)
             return list
         end
+        Streamer.sweepGen = 0
+        function Streamer.applySafe(d) pcall(Streamer.apply, d) end
         function Streamer.sweep()
+            Streamer.sweepGen += 1
+            local gen = Streamer.sweepGen
+            local function keepGoing() return alive() and Streamer.on and Streamer.sweepGen == gen end
             for _, root in ipairs(Streamer.roots()) do
-                for _, d in ipairs(Scan.query(root, "TextLabel, TextButton, TextBox")) do pcall(Streamer.apply, d) end
+                Scan.sliced(Scan.query(root, "TextLabel, TextButton, TextBox"), Streamer.applySafe, keepGoing)
+                if not keepGoing() then return end
             end
             local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
             if hum and hum.DisplayName ~= Streamer.ALIAS then
@@ -1806,7 +1812,7 @@
             saveCfg("streamerMode", on)
             if on then
                 Streamer.watch()
-                pcall(Streamer.sweep)
+                task.spawn(pcall, Streamer.sweep)
             else
                 Streamer.disconnect()
                 Streamer.restore()
@@ -1965,20 +1971,23 @@
         end
 
         local EVENT_MODE = "Event"
-        local MODES = { "Easy", "Intermediate", "Elite", "Expert", "Endless", "Party", EVENT_MODE }
+        local MODES = { "Easy", "Intermediate", "Elite", "Expert", "Nightmare", "Endless", "Party", EVENT_MODE }
         local AUTO_DIFF = "Auto (First)"
         local EVENT_FALLBACK = {
+            { "Easter Day", "Easter26Part1" }, { "Easter Night", "Easter26Part2" },
+            { "Tower Battles Part 2", "TBPart2" }, { "Slime Event", "Slime Event" },
             { "Robot Invasion", "Christmas25Part1" }, { "Assault Mode", "Christmas25Part2" },
-            { "Shattered Moon", "Halloween2025" }, { "Tower Battles", "TowerBattles" },
+            { "Shattered Moon", "Halloween2025" }, { "Tower Battles", "Tower Battles" },
             { "Christmas Part 1", "Christmas24Part1" }, { "Christmas Part 2", "Christmas24Part2" },
-            { "Halloween Part 1", "HalloweenPart1" }, { "Halloween Part 2", "HalloweenPart2" },
-            { "Halloween Part 3", "HalloweenPart3" }, { "Halloween Part 4", "HalloweenPart4" },
+            { "Halloween Part 1", "Halloween Part 1" }, { "Halloween Part 2", "Halloween Part 2" },
+            { "Halloween Part 3", "Halloween Part 3" }, { "Halloween Part 4", "Halloween Part 4" },
         }
         local JOIN_TYPES = { "Solo", "Group: Matchmaking", "Group: Party" }
         local DiffVoteCast = Remotes and Remotes:FindFirstChild("DifficultyVoteCast")
         local DiffVoteReady = Remotes and Remotes:FindFirstChild("DifficultyVoteReady")
         Util.mode, Util.autoMode = cfg("mode", "Easy"), cfg("autoMode", false)
         Util.modeVote = { Party = "Party2025" }
+        Util.modeJoin = { Nightmare = "NightmareWithMapVoting", Party = "Party2025" }
         if Util.mode == "Zone Event" then Util.mode = EVENT_MODE end
         if not table.find(MODES, Util.mode) then Util.mode = "Easy" end
         Util.event = cfg("event", "")
@@ -2027,9 +2036,12 @@
                 Lobby.eventLabels[#Lobby.eventLabels + 1] = label
             end
         end
+        function Lobby.eventLobbyType()
+            return Lobby.eventType and Lobby.eventType[Util.event]
+        end
         function Lobby.lobbyType()
-            if Util.mode == EVENT_MODE then return Lobby.eventType and Lobby.eventType[Util.event] end
-            return Util.modeVote[Util.mode] or Util.mode
+            if Util.mode == EVENT_MODE then return Lobby.eventLobbyType() end
+            return Util.modeJoin[Util.mode] or Util.modeVote[Util.mode] or Util.mode
         end
         function Lobby.modeLabel()
             return Util.mode == EVENT_MODE and ("Event: " .. tostring(Util.event)) or Util.mode
@@ -2061,11 +2073,11 @@
         end
         function Lobby.diffOptions()
             local options = { AUTO_DIFF }
-            for _, diff in ipairs(Lobby.difficulties(Lobby.lobbyType())) do options[#options + 1] = diff end
+            for _, diff in ipairs(Lobby.difficulties(Lobby.eventLobbyType())) do options[#options + 1] = diff end
             return options
         end
         function Lobby.setEventDiff(choice)
-            local lobbyType = Lobby.lobbyType()
+            local lobbyType = Lobby.eventLobbyType()
             if not lobbyType then return end
             local saved = table.clone(Util.eventDiffs)
             saved[lobbyType] = choice ~= AUTO_DIFF and choice or nil
@@ -2137,6 +2149,14 @@
             Lobby.nextTry = os.clock() + 6
         end
         if Lobby.inLobby() then
+            pcall(function()
+                local rf = game:GetService("ReplicatedFirst")
+                local pc = rf and rf:FindFirstChild("Client") and rf.Client:FindFirstChild("PartyClient")
+                if pc then
+                    local data = require(pc).GetPartyData()
+                    if type(data) == "table" then Lobby.party = data end
+                end
+            end)
             local update = Lobby.net("PartyDataUpdate")
             if update then
                 local conn = update.OnClientEvent:Connect(function(party)
@@ -2152,7 +2172,7 @@
         if not Lobby.eventType[Util.event] then Util.event = Lobby.eventLabels[1] or "" end
         local diffDrop
         local function savedDiff()
-            return Util.eventDiffs[Lobby.lobbyType() or ""] or AUTO_DIFF
+            return Util.eventDiffs[Lobby.eventLobbyType() or ""] or AUTO_DIFF
         end
         Box.event:AddLabel("Select Mode = Event, then pick the event and its difficulty")
         Box.event:AddDropdown("Select Event", Lobby.eventLabels, Util.event, function(label)
@@ -2723,7 +2743,7 @@
                         end
                     end)
                 end
-                task.wait(0.25)
+                task.wait(Util.autoShard and 0.25 or 0.5)
             end
         end)
 
@@ -2818,7 +2838,7 @@
                 elseif animConn then
                     unhook()
                 end
-                task.wait(0.25)
+                task.wait(Util.delAnim and 0.25 or 0.5)
             end
             unhook()
         end)
@@ -2835,7 +2855,7 @@
                     if e and not Util.delAnim then pcall(clearUntracked, e, EnemyClass and EnemyClass.GetEnemies) end
                     if pe then pcall(clearUntracked, pe, PathEntityClass and PathEntityClass.GetPathEntities) end
                 end
-                task.wait(0.25)
+                task.wait(Util.clearBodies and 0.25 or 0.5)
             end
         end)
 
@@ -3015,6 +3035,7 @@
             pcall(RunService.Set3dRenderingEnabled, RunService, not on)
             applyFps()
             if blackGui then pcall(blackGui.Destroy, blackGui); blackGui = nil end
+            Util.blackStatus = nil
             if not on then return end
             local g = Instance.new("ScreenGui")
             g.Name = "Nexara_BlackScreen"
@@ -3036,6 +3057,7 @@
             t.TextColor3 = Color3.fromRGB(160, 160, 160)
             t.Text = "Black Screen"
             t.Parent = f
+            Util.blackStatus = t
             g.Parent = uiParent()
             blackGui = g
             local host = uiParent():FindFirstChild("StarHubUI_Host") or CoreGui:FindFirstChild("StarHubUI_Host")
@@ -3139,7 +3161,7 @@
             "Gas Station", "Hakurei Shrine", "Headquarters", "Highrise", "Junction", "Limbo", "Midnight Road",
             "Military Harbor", "Misleading Pond", "Moon Outpost", "Obscure Island", "Oil Field", "Oil Rig",
             "Outpost Forge", "Purgatory", "R&D", "Research Base", "Route", "SFOTH", "Scorched Passage", "Secret Forest",
-            "Simulation", "Singularity", "Sorrows Harbor", "Super Secret Forest", "Survival 202", "Treasure Cove",
+            "Simulation", "Singularity", "Sorrows Harbor", "Space 303", "Super Secret Forest", "Survival 202", "Treasure Cove",
             "Unforgiving Winter", "Vapor City", "Vinland", "Volcanic Mishap", "Winter Fort",
         }
         local mapOptions = {}
@@ -3494,8 +3516,8 @@
             return typeof(main) ~= "Instance" or main.Visible
         end
         local function updateBlackStatus(wave, cash, status)
-            local bs = blackGui and blackGui:FindFirstChild("Status", true)
-            if not bs then return end
+            local bs = blackGui and Util.blackStatus
+            if not (bs and bs.Parent) then return end
             local L = Lang.L
             local text = IN_MATCH and L("Black Screen  ·  Wave %d  ·  $%s  ·  %s", "จอดำ  ·  เวฟ %d  ·  $%s  ·  %s"):format(wave, fmtNum(cash), status) or L("Black Screen  ·  Lobby", "จอดำ  ·  ล็อบบี้")
             if bs.Text ~= text then bs.Text = text end
