@@ -983,9 +983,9 @@
         }
 
         local Handles = { nameInput = nil, recordToggle = nil, playToggle = nil, refreshList = nil }
-        local Drone = { macroControlling = false }
+        local Drone = { macroControlling = false, infAmmoProj = false }
 
-        local Rec = { active = false, steps = {}, idOf = {}, last = {}, nextId = 0, t0 = 0 }
+        local Rec = { active = false, steps = {}, idOf = {}, last = {}, nextId = 0, t0 = 0, skipWave = nil :: number? }
 
         local function snapshot()
             local s = {}
@@ -1242,7 +1242,7 @@
             return true
         end
 
-        local DCtl = {}
+        local DCtl = { ok = nil :: boolean?, AM = nil :: any, Stop = nil :: any }
         local function dcMods()
             if DCtl.ok == nil then
                 DCtl.ok = pcall(function()
@@ -1537,7 +1537,7 @@
         UI = loadStarHub()
         Window = UI:CreateWindow({
             Title = "Nexara", SubTitle = IN_MATCH and "Tower Defense X" or "Tower Defense X (Lobby)", Size = UDim2.fromOffset(720, 485),
-            ToggleKey = Enum.KeyCode.RightControl, Logo = LOGO,
+            ToggleKey = Enum.KeyCode.RightControl, Logo = LOGO, Splash = false,
         })
         WindowFit.apply(Window, cfg("toggleBtnPos", {}), function(pos) saveCfg("toggleBtnPos", pos) end)
         Window:AddNavHeader("MODULES", 1)
@@ -1723,7 +1723,8 @@
             delAnim = cfg("delAnim", false), delVfx = false, vfxConn = nil }
 
         local Streamer = { on = cfg("streamerMode", false), ALIAS = "Nexara", DISCORD = "https://discord.gg/nexara",
-            orig = setmetatable({}, { __mode = "k" }) :: any, conns = {} }
+            orig = setmetatable({}, { __mode = "k" }) :: any, conns = {},
+            namesKey = nil :: string?, nameList = nil :: any }
         function Streamer.who()
             return Streamer.on and Streamer.ALIAS or player.Name
         end
@@ -1992,7 +1993,8 @@
         if not table.find(MODES, Util.mode) then Util.mode = "Easy" end
         Util.event = cfg("event", "")
         Util.eventDiffs = cfg("eventDiffs", {})
-        local Lobby = { joinType = cfg("joinType", "Solo"), enabled = cfg("autoJoinMode", false), nextTry = os.clock() + 3, party = nil }
+        local Lobby = { joinType = cfg("joinType", "Solo"), enabled = cfg("autoJoinMode", false), nextTry = os.clock() + 3, party = nil,
+            ltu = nil :: any, extraDump = nil :: (() -> { string })? }
         if Lobby.joinType == "Group" then Lobby.joinType = "Group: Matchmaking" end
         if not table.find(JOIN_TYPES, Lobby.joinType) then Lobby.joinType = "Solo" end
         function Lobby.inLobby()
@@ -2253,7 +2255,8 @@
 
         local PRESETS = { "Own Loadout", "Assault", "Support", "Heavy Weapons", "Special Forces (VIP)" }
         local PRESET_KEYS = { Assault = "assault", Support = "support", ["Heavy Weapons"] = "heavy weapons", ["Special Forces (VIP)"] = "special forces" }
-        local Preset = { choice = cfg("towerPreset", "Assault"), enabled = cfg("autoPreset", false) }
+        local Preset = { choice = cfg("towerPreset", "Assault"), enabled = cfg("autoPreset", false),
+            title = nil :: TextLabel?, nextScan = nil :: number? }
         if not table.find(PRESETS, Preset.choice) then Preset.choice = PRESETS[2] end
         function Preset.shown(gui)
             local node = gui
@@ -2948,7 +2951,7 @@
         end)
 
         local Lighting = game:GetService("Lighting")
-        local potato = { orig = setmetatable({}, { __mode = "k" }), light = {}, fx = {}, gen = 0 }
+        local potato = { orig = setmetatable({}, { __mode = "k" }), light = {}, fx = {}, gen = 0, conn = nil :: RBXScriptConnection? }
         local function potatoPart(d)
             if not d.Parent or potato.orig[d] then return end
             if d:IsA("BasePart") then
@@ -3151,7 +3154,10 @@
             if want == "" or round.voted then return end
             local options = MapPick.options()
             local hit = MapPick.find(options, want)
-            if hit then return MapPick.vote(round, hit) end
+            if hit then
+                MapPick.vote(round, hit)
+                return
+            end
             if MapPick.tryOverride(round, want, st) then return end
             if not MapPick.enabled then return end
             if MapPick.canChange(round, st) then
