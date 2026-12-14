@@ -2129,10 +2129,22 @@
             task.wait(0.3)
             return Lobby.fire("ClientStartGameRequest")
         end
+        function Lobby.typeEnabled(lobbyType)
+            local ltu = Lobby.typeUtil()
+            if not ltu or type(ltu.VerifyLobbyTypeEnabled) ~= "function" then return true end
+            local ok, enabled = pcall(ltu.VerifyLobbyTypeEnabled, lobbyType)
+            return not ok or enabled ~= false
+        end
         function Lobby.tryJoin()
-            if not Lobby.lobbyType() then
+            local lobbyType = Lobby.lobbyType()
+            if not lobbyType then
                 toast("Select an event first (Select Event).", 4)
                 Lobby.nextTry = os.clock() + 15
+                return
+            end
+            if not Lobby.typeEnabled(lobbyType) then
+                toast(("%s is closed in the game right now. Pick another mode."):format(Lobby.modeLabel()), 5)
+                Lobby.nextTry = os.clock() + 30
                 return
             end
             toast(("Joining %s (%s)..."):format(Lobby.modeLabel(), Lobby.joinType), 3)
@@ -3511,7 +3523,7 @@
             end
             return #on > 0 and table.concat(on, " · ") or Lang.L("None", "ไม่มี")
         end
-        local function windowShown()
+        function Dash.windowShown()
             local main = Window and Window.MainWindow
             return typeof(main) ~= "Instance" or main.Visible
         end
@@ -3522,11 +3534,11 @@
             local text = IN_MATCH and L("Black Screen  ·  Wave %d  ·  $%s  ·  %s", "จอดำ  ·  เวฟ %d  ·  $%s  ·  %s"):format(wave, fmtNum(cash), status) or L("Black Screen  ·  Lobby", "จอดำ  ·  ล็อบบี้")
             if bs.Text ~= text then bs.Text = text end
         end
-        local function pingMs()
+        function Dash.pingMs()
             local ok, ping = pcall(player.GetNetworkPing, player)
             return ok and math.floor((ping or 0) * 2000 + 0.5) or 0
         end
-        local function macroBar()
+        function Dash.macroBar()
             if Rec.active then return { 0, Lang.L("Recording · %d steps", "กำลังอัด · %d ขั้น"):format(#Rec.steps) } end
             if Play.total <= 0 then return { 0, Lang.L("Idle", "ว่าง") } end
             return { Play.index / Play.total, ("%d / %d"):format(Play.index, Play.total) }
@@ -3539,16 +3551,16 @@
             s.time:Set(IN_MATCH and fmtTime(os.clock() - Dash.matchStart) or L("Lobby", "ล็อบบี้"))
             s.towers:Set(IN_MATCH and tostring(towerCount) or "-")
             s.macro:Set(cleanName(State.macroName))
-            s.progress:Set(macroBar())
+            s.progress:Set(Dash.macroBar())
             local wins, losses = cfg("statWins", 0), cfg("statLosses", 0)
             local total = wins + losses
             s.results:Set(L("%dW / %dL", "ชนะ %d / แพ้ %d"):format(wins, losses))
             s.winrate:Set({ total > 0 and wins / total or 0, total > 0 and ("%d%% · %d"):format(math.floor(wins / total * 100 + 0.5), total) or "-" })
-            s.perf:Set(("%d · %d ms"):format(Dash.fps, pingMs()))
+            s.perf:Set(("%d · %d ms"):format(Dash.fps, Dash.pingMs()))
             s.features:Set(activeFeatures())
         end
         local function updateDashboard()
-            if not windowShown() then
+            if not Dash.windowShown() then
                 if blackGui then updateBlackStatus(getWave(), math.floor(getCash()), statusText()) end
                 return
             end
@@ -3629,14 +3641,14 @@
                 if Handles.playToggle then pcall(Handles.playToggle.Set, false) end
                 toast("Stopped recording / playback.", 2)
             end)
-            local resetAt = 0
+            Dash.resetAt = 0
             Dash.quick:AddActionRow("Reset Results", "ล้างสถิติ ชนะ/แพ้ ของ config นี้ (กด 2 ครั้ง)", UI.Icons.Refresh, function()
-                if os.clock() - resetAt > 4 then
-                    resetAt = os.clock()
+                if os.clock() - Dash.resetAt > 4 then
+                    Dash.resetAt = os.clock()
                     toast("Click again within 4s to reset results.", 3)
                     return
                 end
-                resetAt = 0
+                Dash.resetAt = 0
                 saveCfg("statWins", 0)
                 saveCfg("statLosses", 0)
                 toast("Results reset.", 2)
