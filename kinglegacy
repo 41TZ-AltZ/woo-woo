@@ -6,14 +6,14 @@ local Started = false
   
   
 function Hub.Start()  
-    if Started or _G.__NexaraHubStarted then warn("[Nexara Hub] Already started.") return end
+    if Started or _G.__NexaraStarted then warn("[Nexara] Already started.") return end
     Started = true
-    _G.__NexaraHubStarted = true
+    _G.__NexaraStarted = true
     local function AbortStart()
         Started = false
-        _G.__NexaraHubStarted = false
+        _G.__NexaraStarted = false
     end
-    print( "[Nexara Hub] Starting main features..." )   
+    print( "[Nexara] Starting main features..." )   
   
 
     local NexaraUI
@@ -25,7 +25,7 @@ function Hub.Start()
         end)
 
         if not ok or type(loaded) ~= "table" then
-            warn("[Nexara Hub] Failed to load Nexara UI:", loaded)
+            warn("[Nexara] Failed to load Nexara UI:", loaded)
             AbortStart()
             return
         end
@@ -53,8 +53,8 @@ function Hub.Start()
     local cachedRadiusSq = (150 / 2) ^ 2  
   
   
-    local ConfigFile = "NexaraHub_Settings.json"
-    local LegacyConfigFile = "VyrionHub_Settings.json"
+    local ConfigFile = "Nexara_Settings.json"
+    local LegacyConfigFiles = { "NexaraHub_Settings.json", "VyrionHub_Settings.json" }
     local HttpService = game:GetService("HttpService")
     local SavedConfig = {}
     local SavedControls = {}
@@ -62,7 +62,11 @@ function Hub.Start()
     local function LoadConfig()
         if type(readfile) ~= "function" or type(isfile) ~= "function" then return end
         local ok, decoded = pcall(function()
-            local source = isfile(ConfigFile) and ConfigFile or (isfile(LegacyConfigFile) and LegacyConfigFile)
+            local source = isfile(ConfigFile) and ConfigFile
+            for _, legacy in ipairs(LegacyConfigFiles) do
+                if source then break end
+                if isfile(legacy) then source = legacy end
+            end
             if not source then return {} end
             return HttpService:JSONDecode(readfile(source))
         end)
@@ -2351,7 +2355,7 @@ function Hub.Start()
   
   
     Started = true   
-    print( "[Nexara Hub] Main features initialized." )   
+    print( "[Nexara] Main features initialized." )   
 end  
   
 
@@ -2366,7 +2370,7 @@ if not Started then
     end)
 
     if not ok then
-        warn("[Nexara Hub] Startup failed:")
+        warn("[Nexara] Startup failed:")
         warn(tostring(err))
     end
 end
