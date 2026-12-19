@@ -150,28 +150,31 @@ function Hub.Start()
         kenHakiLoad = kenHakiVisualCount >= 3  
     end  
   
-    local function RegisterKenHakiVisual(instance)  
-        if IsKenHakiVisual(instance) then  
-            kenHakiVisualCount += 1  
-            UpdateKenHakiLoad()  
-        end  
-    end  
-  
-    local function UnregisterKenHakiVisual(instance)  
-        if IsKenHakiVisual(instance) then  
-            kenHakiVisualCount = math.max(0, kenHakiVisualCount - 1)  
-            UpdateKenHakiLoad()  
-        end  
-    end  
-  
-    task.spawn(function()  
-        local count = 0  
-        for _, instance in ipairs(workspace:GetDescendants()) do   
-            if IsKenHakiVisual(instance) then count += 1 end   
-        end   
-        kenHakiVisualCount = count   
-        UpdateKenHakiLoad()   
-    end)  
+    local kenHakiVisuals = setmetatable({}, { __mode = "k" })
+
+    local function RegisterKenHakiVisual(instance)
+        if kenHakiVisuals[instance] or not IsKenHakiVisual(instance) then return end
+        kenHakiVisuals[instance] = true
+        kenHakiVisualCount += 1
+        UpdateKenHakiLoad()
+    end
+
+    local function UnregisterKenHakiVisual(instance)
+        if not kenHakiVisuals[instance] then return end
+        kenHakiVisuals[instance] = nil
+        kenHakiVisualCount = math.max(0, kenHakiVisualCount - 1)
+        UpdateKenHakiLoad()
+    end
+
+    task.spawn(function()
+        for className in pairs(KEN_HAKI_CLASSES) do
+            task.wait()
+            for index, instance in ipairs(workspace:QueryDescendants(className)) do
+                RegisterKenHakiVisual(instance)
+                if index % 150 == 0 then task.wait() end
+            end
+        end
+    end)
   
     workspace.DescendantAdded:Connect(function(instance)  
         RegisterKenHakiVisual(instance)  
@@ -1568,14 +1571,31 @@ function Hub.Start()
                     equippedTool = item
                 end
             end
+            table.sort(tools, function(a, b) return a.Name < b.Name end)
 
             local signatureParts = {}
             for _, tool in ipairs(tools) do
-                table.insert(signatureParts, tool.Name .. "|" .. tool.TextureId .. "|" .. tostring(tool == equippedTool))
+                table.insert(signatureParts, tool.Name .. "|" .. tool.TextureId)
             end
             local signature = table.concat(signatureParts, ";")
-            if container:GetAttribute("SlotsSignature") ~= signature then
+            local equippedIndex = equippedTool and table.find(tools, equippedTool) or 0
+            if container:GetAttribute("SlotsSignature") == signature then
+                if container:GetAttribute("SlotsEquipped") ~= equippedIndex then
+                    container:SetAttribute("SlotsEquipped", equippedIndex)
+                    for index = 1, #tools do
+                        local slot = container:FindFirstChild("Slot" .. index)
+                        local slotStroke = slot and slot:FindFirstChild("SlotStroke")
+                        if slotStroke then
+                            local isEquipped = index == equippedIndex
+                            slotStroke.Thickness = isEquipped and 2 or 1
+                            slotStroke.Color = isEquipped and Color3.fromRGB(235, 45, 45) or Color3.fromRGB(70, 70, 70)
+                            slotStroke.Transparency = isEquipped and 0 or 0.5
+                        end
+                    end
+                end
+            else
                 container:SetAttribute("SlotsSignature", signature)
+                container:SetAttribute("SlotsEquipped", equippedIndex)
                 for _, child in ipairs(container:GetChildren()) do
                     if child:IsA("ImageLabel") then child:Destroy() end
                 end
@@ -1709,7 +1729,7 @@ function Hub.Start()
   
     AntiLagTab:Section({ Title = "Visual Performance", Icon = "zap", Opened = false, Desc = "" })
   
-    local antiLagCache = {}  
+    local antiLagCache = setmetatable({}, { __mode = "k" })
     local removedTreeChildren = {}  
     local antiLagConnection = nil  
   
@@ -1770,14 +1790,40 @@ function Hub.Start()
         end   
     end  
   
-    local function EnableAntiLag()  
-        for _, instance in ipairs( workspace:GetDescendants() ) do
-            OptimizeVisual(instance)
-            if ( instance:IsA("Folder") or instance:IsA("Model") ) and instance.Name == "Tree" then
-                RemoveTreeChildren(instance)
+    local ANTI_LAG_CLASSES = { "ParticleEmitter", "Trail", "Beam", "PointLight", "SpotLight", "SurfaceLight", "Smoke", "Fire" }
+    local ANTI_LAG_CLASS_SET = {}
+    for _, className in ipairs(ANTI_LAG_CLASSES) do ANTI_LAG_CLASS_SET[className] = true end
+    local ANTI_LAG_BATCH = 200
+
+    local function OptimizeEffectsIn(root)
+        for _, className in ipairs(ANTI_LAG_CLASSES) do
+            for _, instance in ipairs(root:QueryDescendants(className)) do
+                OptimizeVisual(instance)
             end
         end
-    end  
+    end
+
+    local function EnableAntiLag()
+        task.spawn(function()
+            local processed = 0
+            for _, className in ipairs(ANTI_LAG_CLASSES) do
+                for _, instance in ipairs(workspace:QueryDescendants(className)) do
+                    if not _G.Settings.antiLag then return end
+                    OptimizeVisual(instance)
+                    processed += 1
+                    if processed % ANTI_LAG_BATCH == 0 then task.wait() end
+                end
+            end
+            for _, className in ipairs({ "Model", "Folder" }) do
+                for _, instance in ipairs(workspace:QueryDescendants(className)) do
+                    if not _G.Settings.antiLag then return end
+                    if instance.Name == "Tree" then RemoveTreeChildren(instance) end
+                    processed += 1
+                    if processed % ANTI_LAG_BATCH == 0 then task.wait() end
+                end
+            end
+        end)
+    end
   
     local function RestoreAntiLag()  
         for instance, properties in pairs( antiLagCache ) do   
@@ -1792,17 +1838,16 @@ function Hub.Start()
     end  
   
     local function CheckNewAntiLagObject(instance)  
-        if not _G.Settings.antiLag then return end   
-        if IsProtectedKenHakiObject(instance) then return end   
-        if instance.Name == "Tree" and ( instance:IsA("Folder") or instance:IsA("Model") ) then   
-            task.defer(function()   
-                if instance.Parent then RemoveTreeChildren(instance) end   
-            end)   
-            return   
-        end   
-        if instance:IsA("ParticleEmitter") or instance:IsA("Trail") or instance:IsA("Beam") or instance:IsA("PointLight") or instance:IsA("SpotLight") or instance:IsA("SurfaceLight") or instance:IsA("Smoke") or instance:IsA("Fire") then   
-            OptimizeVisual(instance)   
-        end   
+        if not _G.Settings.antiLag then return end
+        if instance.Name == "Tree" and ( instance:IsA("Folder") or instance:IsA("Model") ) then
+            task.defer(function()
+                if instance.Parent then RemoveTreeChildren(instance) end
+            end)
+            return
+        end
+        if ANTI_LAG_CLASS_SET[instance.ClassName] then
+            OptimizeVisual(instance)
+        end
     end  
   
     local function StartAntiLagMonitor()  
@@ -1845,11 +1890,10 @@ function Hub.Start()
 
     local function ReduceEffectInstance(instance)
         OptimizeVisual(instance)
-        for _, descendant in ipairs(instance:GetDescendants()) do
-            OptimizeVisual(descendant)
-        end
+        OptimizeEffectsIn(instance)
         instance.DescendantAdded:Connect(function(descendant)
             if not _G.Settings.reduceSkillEffects then return end
+            if not ANTI_LAG_CLASS_SET[descendant.ClassName] then return end
             OptimizeVisual(descendant)
         end)
     end
