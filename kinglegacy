@@ -2372,17 +2372,21 @@ function Hub.Start()
             end
 
             local oldNamecall
+            local function RewriteSkillArgs(skillArgs)
+                if typeof( skillArgs ) ~= "table" then return end
+                local ok, skillPosition = pcall(AimCore.ComputeCFrame, cachedAimTarget)
+                skillPosition = ok and skillPosition or _G.pos_skill
+                if typeof( skillPosition ) == "CFrame" then skillArgs.MouseHit = skillPosition end
+            end
             local hookFn = wrapC(function(self, ...)
-                if getnamecallmethod() == "InvokeServer" and (not isCaller or not isCaller()) then
-                    if typeof(self) == "Instance" and self.Name == "SkillAction" and AimModeActive() then
-                        local skillPosition = AimCore.ComputeCFrame(cachedAimTarget) or _G.pos_skill
-                        if skillPosition then
-                            local skillArgs = select( 2, ... )
-                            if typeof( skillArgs ) == "table" then skillArgs.MouseHit = skillPosition end
-                        end
-                    end
+                if getnamecallmethod() ~= "InvokeServer" or (isCaller and isCaller()) then
+                    return oldNamecall( self, ... )
                 end
-                return oldNamecall( self, ... )
+                if typeof(self) ~= "Instance" or self.Name ~= "SkillAction" or not AimModeActive() then
+                    return oldNamecall( self, ... )
+                end
+                RewriteSkillArgs( select( 2, ... ) )
+                return self.InvokeServer( self, ... )
             end)
 
             if type(hookmetamethod) == "function" then
