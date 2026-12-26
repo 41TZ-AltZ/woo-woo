@@ -733,6 +733,13 @@ do
         ["rbxassetid://82417661349987"] = true,
     }
     local connections = {}
+    local function anyCounterOn()
+        if st.toggleTSpecial or st.toggleDribble then return true end
+        for i = 1, #toggleKeys do
+            if st[toggleKeys[i]] then return true end
+        end
+        return false
+    end
     local function montackleanim(animator, targetPlayer)
         if connections[targetPlayer] then
             if connections[targetPlayer].animLoop then connections[targetPlayer].animLoop:Disconnect() end
@@ -740,6 +747,7 @@ do
         end
         connections[targetPlayer] = {}
         connections[targetPlayer].animatorConn = animator.AnimationPlayed:Connect(function(animTrack)
+            if not anyCounterOn() then return end
             if not steal_set[animTrack.Animation and animTrack.Animation.AnimationId] then return end
             if targetPlayer.Team == player.Team then return end
             local lastFire = 0
@@ -1470,6 +1478,7 @@ do
     }
     local Distances = {}
     for _, cfg in pairs(DashConfigs) do Distances[cfg.sliderVar] = 0 end
+    local dashEnabled = false
     local ActiveDashes = {}
     local cachedHRP   = nil
     local renderConn  = nil
@@ -1548,7 +1557,7 @@ do
         end
     end
     local function onAnimationPlayed(track)
-        if not track.Animation then return end
+        if not dashEnabled or not track.Animation then return end
         local list = animIndex[track.Animation.AnimationId]
         if not list or not cachedHRP or not cachedHRP.Parent then return end
         for _, m in ipairs(list) do
@@ -1568,6 +1577,31 @@ do
     end
     if player.Character then task.spawn(setupDashChar, player.Character) end
     trackConn(player.CharacterAdded:Connect(setupDashChar))
+    local dashToggle = d:Toggle("Movement Buffs", "Turns All Distance Move Buffs On / Off.", function(on)
+        dashEnabled = on
+        if not on then
+            table.clear(ActiveDashes)
+            if renderConn then renderConn:Disconnect(); renderConn = nil end
+        end
+        notify("Movement Buffs", on and "Enabled." or "Disabled.", 1)
+    end)
+    function Shared.toggleMovementBuffs()
+        if dashToggle and dashToggle.Set then pcall(dashToggle.Set, not dashEnabled) end
+    end
+    local dashBindKey = nil
+    d:Textbox("Movement Buffs Keybind", "Enter Key (Example: G, B, LeftAlt). Blank Or None Unbinds.", function(v)
+        local key = parseKey(v)
+        if key == nil then
+            notify("Movement Buffs Keybind", "Invalid Key: '" .. tostring(v) .. "'. Bind Was Not Bound.", 3)
+            return
+        end
+        dashBindKey = key or nil
+        notify("Movement Buffs Keybind", key and ("Bind Set To: " .. key.Name .. ".") or "Bind Is Currently Unbound.", 2)
+    end)
+    trackConn(UserInputService.InputBegan:Connect(function(input, gp)
+        if gp or not dashBindKey or input.KeyCode ~= dashBindKey then return end
+        Shared.toggleMovementBuffs()
+    end))
     local function slider(label, max, key)
         d:Slider(label, 0, 0, max, 1, function(v) Distances[key] = v end)
     end
@@ -2928,6 +2962,10 @@ do
         if Shared.toggleMetavision then Shared.toggleMetavision() end
     end)
     mobile:Button("Metavision (Mobile Button)", "Toggles Metavision (Silent). Click again to remove.", toggleMetavisionBtn)
+    local toggleMovementBtn = mobileButtonToggle("MovementBuffsMobile", "Move", function()
+        if Shared.toggleMovementBuffs then Shared.toggleMovementBuffs() end
+    end)
+    mobile:Button("Movement Buffs (Mobile Button)", "Toggles Distance Move Buffs. Click again to remove.", toggleMovementBtn)
     genv.MobileKeySystem = genv.MobileKeySystem or { key = "", buttons = {} }
     local keyAliases = {
         leftalt="LeftAlt", rightalt="RightAlt", leftshift="LeftShift", rightshift="RightShift",
